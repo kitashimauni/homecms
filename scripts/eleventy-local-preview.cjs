@@ -20,6 +20,11 @@ const LEGACY_METADATA_PATH = "/__hugo_cms_metadata";
 const LEGACY_INVALIDATE_PATH = "/__hugo_cms_invalidate";
 const WATCH_RECOVERY_DELAY_MS = 750;
 const WATCH_RECOVERY_INTERVAL_MS = 1000;
+const WATCH_RECOVERY_MAX_ATTEMPTS = 3;
+const WATCH_RECOVERY_MAX_BACKOFF_MS = 5000;
+const WATCH_GENERATION_TIMEOUT_MS = 15000;
+const WATCH_STALLED_TIMEOUT_MS = 60000;
+const WATCH_BUILD_TIMEOUT_MS = 120000;
 const RELOAD_SCRIPT = `(() => {
   const protocol = location.protocol === "https:" ? "wss:" : "ws:";
   const socket = new WebSocket(protocol + "//" + location.host + "${RELOAD_SOCKET_PATH}");
@@ -84,21 +89,75 @@ function readFrontMatter(filePath) {
   }
 }
 
-function createBuildState(input) {
+function parsePositiveInteger(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 1) return null;
+  return Math.floor(parsed);
+}
+
+function readBuildStateOption(options, optionName, envName, fallback) {
+  const fromOptions = parsePositiveInteger(options?.[optionName]);
+  if (fromOptions !== null) return fromOptions;
+  const fromEnvironment = parsePositiveInteger(process.env[envName]);
+  if (fromEnvironment !== null) return fromEnvironment;
+  return fallback;
+}
+
+function resolveBuildStateOptions(options = {}) {
+  return {
+    recoveryDelayMs: readBuildStateOption(options, "recoveryDelayMs", "HOMECMS_ELEVENTY_RECOVERY_DELAY_MS", WATCH_RECOVERY_DELAY_MS),
+    recoveryIntervalMs: readBuildStateOption(options, "recoveryIntervalMs", "HOMECMS_ELEVENTY_RECOVERY_INTERVAL_MS", WATCH_RECOVERY_INTERVAL_MS),
+    recoveryMaxAttempts: readBuildStateOption(options, "recoveryMaxAttempts", "HOMECMS_ELEVENTY_RECOVERY_MAX_ATTEMPTS", WATCH_RECOVERY_MAX_ATTEMPTS),
+    recoveryMaxBackoffMs: readBuildStateOption(options, "recoveryMaxBackoffMs", "HOMECMS_ELEVENTY_RECOVERY_MAX_BACKOFF_MS", WATCH_RECOVERY_MAX_BACKOFF_MS),
+    generationTimeoutMs: readBuildStateOption(options, "generationTimeoutMs", "HOMECMS_ELEVENTY_GENERATION_TIMEOUT_MS", WATCH_GENERATION_TIMEOUT_MS),
+    stalledTimeoutMs: readBuildStateOption(options, "stalledTimeoutMs", "HOMECMS_ELEVENTY_STALLED_TIMEOUT_MS", WATCH_STALLED_TIMEOUT_MS),
+    buildTimeoutMs: readBuildStateOption(options, "buildTimeoutMs", "HOMECMS_ELEVENTY_BUILD_TIMEOUT_MS", WATCH_BUILD_TIMEOUT_MS),
+  };
+}
+
+function createBuildState(input, options = {}) {
+  const config = resolveBuildStateOptions(options);
   const state = {
     inputRoot: path.resolve(process.cwd(), input),
     ready: false,
     building: true,
+    degraded: false,
+    degradedReason: "",
+    degradedAt: 0,
     entries: new Map(),
     invalidationGeneration: 0,
     activeBuildGeneration: 0,
     invalidationAt: 0,
     invalidationPath: "",
     invalidationSnapshot: null,
+    pendingInvalidations: new Map(),
+    pendingRootGeneration: 0,
     lastBuildCompletedAt: 0,
+    lastBuildStartedAt: 0,
+    lastBuildFinishedAt: 0,
+    lastBuildFailedAt: 0,
+    lastBuildTimedOutAt: 0,
+    lastBuildDurationMs: 0,
+    lastBuildTrigger: "",
+    lastBuildOutcome: "",
+    lastBuildFailureReason: "",
+    buildCount: 0,
+    buildSequence: 0,
+    activeBuild: null,
+    buildTimer: null,
     hasCompletedBuild: false,
     buildIncremental: false,
     recoveryTimer: null,
+    recoveryAttempts: 0,
+    recoveryEpisodeStartedAt: 0,
+    recoveryDeadlineAt: 0,
+    stalledDeadlineAt: 0,
+    generationDeadlineAt: 0,
+    lastRecoveryAttemptAt: 0,
+    lastRecoveryError: "",
+    watchAttemptPending: false,
+    watchAttemptStartedAt: 0,
   };
   const clearRecoveryTimer = () => {
     if (state.recoveryTimer !== null) {
@@ -106,49 +165,216 @@ function createBuildState(input) {
       state.recoveryTimer = null;
     }
   };
-  const scheduleRecovery = () => {
+  const clearBuildTimer = () => {
+    if (state.buildTimer !== null) {
+      clearTimeout(state.buildTimer);
+      state.buildTimer = null;
+    }
+  };
+  const clearTimers = () => {
+    clearRecoveryTimer();
+    clearBuildTimer();
+  };
+  const clearDegraded = () => {
+    state.degraded = false;
+    state.degradedReason = "";
+    state.degradedAt = 0;
+  };
+  const markDegraded = (reason) => {
+    clearRecoveryTimer();
+    state.ready = false;
+    state.building = false;
+    state.degraded = true;
+    state.degradedReason = reason;
+    state.degradedAt = Date.now();
+  };
+  const resetRecoveryEpisode = (now) => {
+    clearRecoveryTimer();
+    state.recoveryAttempts = 0;
+    state.lastRecoveryAttemptAt = 0;
+    state.lastRecoveryError = "";
+    state.recoveryEpisodeStartedAt = now;
+    state.stalledDeadlineAt = now + config.stalledTimeoutMs;
+    state.generationDeadlineAt = now + config.generationTimeoutMs;
+    state.recoveryDeadlineAt = Math.min(
+      state.generationDeadlineAt,
+      state.stalledDeadlineAt,
+    );
+  };
+  const scheduleRecoveryTimer = (delay) => {
     if (state.recoveryTimer !== null) return;
-    const recover = () => {
-      state.recoveryTimer = null;
-      if (state.ready || state.activeBuildGeneration >= state.invalidationGeneration || !state.invalidationPath) return;
-      try {
-        const inputRoot = path.resolve(state.inputRoot);
-        let recoveryPath = path.resolve(inputRoot, state.invalidationPath);
-        const relativePath = path.relative(inputRoot, recoveryPath);
-        if (relativePath.startsWith(".." + path.sep) || path.isAbsolute(relativePath)) return;
-        // A deleted article no longer has an mtime to touch. Walk up to the
-        // nearest existing directory so the watcher still receives a
-        // notification after a coalesced delete event.
-        while (!fs.existsSync(recoveryPath) && recoveryPath !== inputRoot) {
-          recoveryPath = path.dirname(recoveryPath);
-        }
-        fs.utimesSync(recoveryPath, new Date(), new Date());
-      } catch (_) {
-        // The update may still be writing the file. Keep retrying until a
-        // build observes the invalidation or the process is stopped.
-      }
-      state.recoveryTimer = setTimeout(recover, WATCH_RECOVERY_INTERVAL_MS);
-      state.recoveryTimer.unref?.();
-    };
-    state.recoveryTimer = setTimeout(recover, WATCH_RECOVERY_DELAY_MS);
+    let effectiveDelay = delay;
+    if (state.recoveryDeadlineAt > 0) {
+      const remaining = state.recoveryDeadlineAt - Date.now();
+      effectiveDelay = remaining <= 0 ? 0 : Math.min(delay, remaining);
+    }
+    state.recoveryTimer = setTimeout(recover, effectiveDelay);
     state.recoveryTimer.unref?.();
   };
-  state.begin = ({ incremental = false } = {}) => {
+  const recover = () => {
+    state.recoveryTimer = null;
+    if (state.ready || state.degraded) return;
+    // A running build already covers the current generation; its timeout
+    // handles hangs and update() resumes recovery if newer work is pending.
+    if (state.activeBuild) return;
+    if (!state.invalidationPath) return;
+    const current = Date.now();
+    const effectiveDeadline = state.recoveryDeadlineAt
+      || Math.min(
+        state.generationDeadlineAt > 0 ? state.generationDeadlineAt : state.stalledDeadlineAt,
+        state.stalledDeadlineAt > 0 ? state.stalledDeadlineAt : state.generationDeadlineAt,
+      );
+    if (effectiveDeadline > 0 && current >= effectiveDeadline) {
+      const stalledExpired = state.stalledDeadlineAt > 0 && current >= state.stalledDeadlineAt
+        && state.stalledDeadlineAt <= (state.generationDeadlineAt || state.stalledDeadlineAt);
+      markDegraded(stalledExpired ? "stalled_timeout" : "generation_timeout");
+      return;
+    }
+    if (state.recoveryAttempts >= config.recoveryMaxAttempts) {
+      markDegraded("watch_recovery_exhausted");
+      return;
+    }
+    state.recoveryAttempts += 1;
+    state.lastRecoveryAttemptAt = current;
+    state.lastRecoveryError = "";
+    try {
+      const inputRoot = path.resolve(state.inputRoot);
+      let recoveryPath = path.resolve(inputRoot, state.invalidationPath);
+      const relativePath = path.relative(inputRoot, recoveryPath);
+      if (relativePath.startsWith(".." + path.sep) || path.isAbsolute(relativePath)) return;
+      // A deleted article no longer has an mtime to touch. Walk up to the
+      // nearest existing directory so the watcher still receives a
+      // notification after a coalesced delete event.
+      while (!fs.existsSync(recoveryPath) && recoveryPath !== inputRoot) {
+        recoveryPath = path.dirname(recoveryPath);
+      }
+      fs.utimesSync(recoveryPath, new Date(), new Date());
+    } catch (error) {
+      // The update may still be writing the file. Continue within the bounded
+      // recovery budget and surface the last error in diagnostics.
+      state.lastRecoveryError = String(error?.message || error).slice(0, 200);
+    }
+    const backoff = Math.min(
+      config.recoveryIntervalMs * (2 ** Math.max(0, state.recoveryAttempts - 1)),
+      config.recoveryMaxBackoffMs,
+    );
+    scheduleRecoveryTimer(backoff);
+  };
+  const scheduleBuildTimeout = (buildSequence) => {
+    clearBuildTimer();
+    state.buildTimer = setTimeout(() => {
+      state.buildTimer = null;
+      if (!state.activeBuild || state.activeBuild.sequence !== buildSequence) return;
+      const current = Date.now();
+      state.activeBuild.timedOut = true;
+      state.lastBuildOutcome = "timeout";
+      state.lastBuildFailureReason = "build_timeout";
+      state.lastBuildTimedOutAt = current;
+      state.lastBuildFinishedAt = current;
+      state.lastBuildDurationMs = current - state.activeBuild.startedAt;
+      markDegraded("build_timeout");
+    }, config.buildTimeoutMs);
+    state.buildTimer.unref?.();
+  };
+  const failWatchAttempt = (reason) => {
+    const current = Date.now();
+    clearTimers();
+    const active = state.activeBuild;
+    if (active) {
+      state.lastBuildDurationMs = current - active.startedAt;
+    } else if (state.watchAttemptStartedAt > 0) {
+      state.lastBuildDurationMs = current - state.watchAttemptStartedAt;
+    }
+    state.activeBuild = null;
+    state.watchAttemptPending = false;
+    state.watchAttemptStartedAt = 0;
+    state.lastBuildOutcome = "failed";
+    state.lastBuildFailureReason = reason;
+    state.lastBuildFailedAt = current;
+    state.lastBuildFinishedAt = current;
+    markDegraded(reason);
+  };
+  state.begin = ({ incremental = false, trigger = "" } = {}) => {
+    clearRecoveryTimer();
+    clearBuildTimer();
+    const current = Date.now();
+    const buildTrigger = trigger || (state.watchAttemptPending ? "watch" : state.hasCompletedBuild ? "watch" : "initial");
+    const sequence = state.buildSequence + 1;
+    state.buildSequence = sequence;
+    state.activeBuild = {
+      sequence,
+      startedAt: current,
+      trigger: buildTrigger,
+      incremental: !!incremental,
+      timedOut: false,
+    };
     state.activeBuildGeneration = state.invalidationGeneration;
     state.ready = false;
+    clearDegraded();
     state.building = true;
     state.buildIncremental = incremental;
+    state.lastBuildStartedAt = current;
+    state.lastBuildTrigger = buildTrigger;
+    state.lastBuildOutcome = "running";
+    state.lastBuildFailureReason = "";
+    state.buildCount += 1;
+    state.recoveryAttempts = 0;
+    state.lastRecoveryAttemptAt = 0;
+    state.lastRecoveryError = "";
+    state.recoveryEpisodeStartedAt = 0;
+    state.stalledDeadlineAt = 0;
+    state.generationDeadlineAt = 0;
+    state.recoveryDeadlineAt = 0;
+    scheduleBuildTimeout(sequence);
+  };
+  state.beforeWatch = () => {
+    if (state.watchAttemptPending) {
+      failWatchAttempt("build_failed");
+    }
+    state.watchAttemptPending = true;
+    state.watchAttemptStartedAt = Date.now();
+  };
+  state.afterWatch = () => {
+    if (state.watchAttemptPending) {
+      failWatchAttempt("build_failed");
+    }
+    state.watchAttemptPending = false;
+    state.watchAttemptStartedAt = 0;
   };
   state.shouldUseIncrementalBuild = () => {
-    if (!state.hasCompletedBuild || !state.invalidationPath || state.invalidationPath === ".") return false;
-    const metadataPath = normalizeMetadataPath(state.invalidationPath);
-    const snapshot = state.invalidationSnapshot;
-    if (!state.entries.has(metadataPath) || snapshot?.path !== metadataPath) return false;
-    const currentFrontMatter = readFrontMatter(path.resolve(state.inputRoot, metadataPath));
-    return currentFrontMatter !== null && currentFrontMatter === snapshot.frontMatter;
+    if (!state.hasCompletedBuild) return false;
+    if (state.pendingRootGeneration > 0 || state.pendingInvalidations.size === 0) {
+      if (!state.invalidationPath || state.invalidationPath === ".") return false;
+    }
+    const pendingEntries = [...state.pendingInvalidations.entries()];
+    if (pendingEntries.length === 0) {
+      const metadataPath = normalizeMetadataPath(state.invalidationPath);
+      const snapshot = state.invalidationSnapshot;
+      if (!state.entries.has(metadataPath) || snapshot?.path !== metadataPath) return false;
+      const currentFrontMatter = readFrontMatter(path.resolve(state.inputRoot, metadataPath));
+      return currentFrontMatter !== null && currentFrontMatter === snapshot.frontMatter;
+    }
+    for (const [metadataPath, pending] of pendingEntries) {
+      if (!state.entries.has(metadataPath)) return false;
+      const currentFrontMatter = readFrontMatter(path.resolve(state.inputRoot, metadataPath));
+      if (currentFrontMatter === null || currentFrontMatter !== pending.frontMatter) return false;
+    }
+    return true;
   };
   state.wasIncrementalBuild = () => state.buildIncremental;
   state.update = (results, { incremental = false } = {}) => {
+    const current = Date.now();
+    clearBuildTimer();
+    const active = state.activeBuild;
+    state.activeBuild = null;
+    state.watchAttemptPending = false;
+    state.watchAttemptStartedAt = 0;
+    state.lastBuildOutcome = "success";
+    state.lastBuildFailureReason = "";
+    state.lastBuildFinishedAt = current;
+    if (active) {
+      state.lastBuildDurationMs = current - active.startedAt;
+    }
     const entries = incremental && state.hasCompletedBuild
       ? new Map(state.entries)
       : new Map();
@@ -176,30 +402,75 @@ function createBuildState(input) {
         url,
       });
     }
-    if (incremental && state.invalidationPath && state.invalidationPath !== ".") {
-      const invalidatedPath = path.resolve(state.inputRoot, state.invalidationPath);
-      const invalidatedMetadataPath = normalizeMetadataPath(state.invalidationPath);
-      if (!fs.existsSync(invalidatedPath) || (entries.has(invalidatedMetadataPath) && !updatedPaths.has(invalidatedMetadataPath))) {
-        entries.delete(invalidatedMetadataPath);
+    const deleteMissingOrUnchangedEntry = (metadataPath) => {
+      const invalidatedPath = path.resolve(state.inputRoot, metadataPath);
+      if (!fs.existsSync(invalidatedPath) || (state.entries.has(metadataPath) && !updatedPaths.has(metadataPath))) {
+        entries.delete(metadataPath);
+      }
+    };
+    if (incremental && state.hasCompletedBuild) {
+      for (const [metadataPath, pending] of state.pendingInvalidations) {
+        if (pending.generation > state.activeBuildGeneration) continue;
+        deleteMissingOrUnchangedEntry(metadataPath);
       }
     }
+    for (const [metadataPath, pending] of [...state.pendingInvalidations.entries()]) {
+      if (pending.generation > state.activeBuildGeneration) continue;
+      const invalidatedPath = path.resolve(state.inputRoot, metadataPath);
+      if (!incremental) {
+        state.pendingInvalidations.delete(metadataPath);
+      } else if (!fs.existsSync(invalidatedPath) || updatedPaths.has(metadataPath)
+        || (state.entries.has(metadataPath) && !updatedPaths.has(metadataPath))) {
+        state.pendingInvalidations.delete(metadataPath);
+      }
+    }
+    if (state.pendingRootGeneration > 0 && state.pendingRootGeneration <= state.activeBuildGeneration && !incremental) {
+      state.pendingRootGeneration = 0;
+    }
     state.entries = entries;
-    state.ready = state.activeBuildGeneration >= state.invalidationGeneration;
+    const hasPendingInvalidation = state.pendingInvalidations.size > 0 || state.pendingRootGeneration > 0;
+    state.ready = state.activeBuildGeneration >= state.invalidationGeneration && !hasPendingInvalidation;
     state.building = !state.ready;
-    state.lastBuildCompletedAt = Date.now();
+    state.lastBuildCompletedAt = current;
     state.hasCompletedBuild = true;
     if (state.ready) {
+      clearDegraded();
       state.invalidationAt = 0;
       state.invalidationPath = "";
       state.invalidationSnapshot = null;
+      state.pendingInvalidations.clear();
+      state.pendingRootGeneration = 0;
+      state.recoveryAttempts = 0;
+      state.lastRecoveryAttemptAt = 0;
+      state.lastRecoveryError = "";
+      state.recoveryEpisodeStartedAt = 0;
+      state.stalledDeadlineAt = 0;
+      state.generationDeadlineAt = 0;
+      state.recoveryDeadlineAt = 0;
       clearRecoveryTimer();
+    } else {
+      clearDegraded();
+      state.building = true;
+      if (state.recoveryEpisodeStartedAt === 0) {
+        resetRecoveryEpisode(current);
+      } else {
+        state.generationDeadlineAt = Math.min(
+          state.generationDeadlineAt || current + config.generationTimeoutMs,
+          state.stalledDeadlineAt,
+        );
+        state.recoveryDeadlineAt = Math.min(state.generationDeadlineAt, state.stalledDeadlineAt);
+      }
+      if (!state.activeBuild && state.recoveryTimer === null) {
+        scheduleRecoveryTimer(config.recoveryDelayMs);
+      }
     }
   };
   state.invalidate = (articlePath = "") => {
+    const current = Date.now();
+    const wasReady = state.ready;
     state.invalidationGeneration += 1;
     state.ready = false;
-    state.building = true;
-    state.invalidationAt = Date.now();
+    state.invalidationAt = current;
     const absoluteArticlePath = path.resolve(state.inputRoot, articlePath);
     const relativeArticlePath = path.relative(state.inputRoot, absoluteArticlePath);
     state.invalidationPath = articlePath && relativeArticlePath && !relativeArticlePath.startsWith(".." + path.sep) && !path.isAbsolute(relativeArticlePath)
@@ -211,15 +482,69 @@ function createBuildState(input) {
         path: state.invalidationPath,
         frontMatter: readFrontMatter(path.resolve(state.inputRoot, state.invalidationPath)),
       };
-    clearRecoveryTimer();
-    scheduleRecovery();
+    if (state.invalidationPath === ".") {
+      state.pendingRootGeneration = state.invalidationGeneration;
+    } else {
+      state.pendingInvalidations.set(state.invalidationPath, {
+        generation: state.invalidationGeneration,
+        frontMatter: state.invalidationSnapshot.frontMatter,
+      });
+    }
+    // Degraded is sticky until a build starts/succeeds. New edits still update
+    // pending content, and their filesystem event can start a fresh build, but
+    // continuous invalidations cannot restart recovery indefinitely.
+    if (state.degraded) {
+      state.building = false;
+      return state.invalidationGeneration;
+    }
+    state.building = true;
+    if (wasReady || state.recoveryEpisodeStartedAt === 0) {
+      resetRecoveryEpisode(current);
+    } else {
+      state.generationDeadlineAt = current + config.generationTimeoutMs;
+      state.recoveryDeadlineAt = Math.min(
+        state.generationDeadlineAt,
+        state.stalledDeadlineAt > 0 ? state.stalledDeadlineAt : current + config.stalledTimeoutMs,
+      );
+    }
+    // Continuous invalidations keep the latest pending path but must not
+    // postpone the first recovery attempt or extend the overall stalled limit.
+    if (!state.activeBuild && state.recoveryTimer === null) {
+      scheduleRecoveryTimer(config.recoveryDelayMs);
+    }
     return state.invalidationGeneration;
   };
+  state.status = () => (state.ready ? "ready" : state.degraded ? "degraded" : "building");
   state.diagnostics = () => ({
     invalidation_generation: state.invalidationGeneration,
     active_build_generation: state.activeBuildGeneration,
     last_build_completed_at: state.lastBuildCompletedAt,
     invalidation_at: state.invalidationAt,
+    degraded: state.degraded,
+    degraded_reason: state.degradedReason,
+    degraded_at: state.degradedAt,
+    build_in_progress: state.activeBuild !== null && !state.activeBuild.timedOut,
+    build_timed_out: state.activeBuild?.timedOut === true,
+    build_trigger: state.lastBuildTrigger,
+    build_incremental: state.buildIncremental,
+    build_count: state.buildCount,
+    build_started_at: state.lastBuildStartedAt,
+    build_finished_at: state.lastBuildFinishedAt,
+    build_duration_ms: state.lastBuildDurationMs,
+    last_build_outcome: state.lastBuildOutcome,
+    last_build_failure_reason: state.lastBuildFailureReason,
+    last_build_failed_at: state.lastBuildFailedAt,
+    last_build_timed_out_at: state.lastBuildTimedOutAt,
+    pending_generation: state.ready ? 0 : state.invalidationGeneration,
+    pending_invalidation_count: state.pendingInvalidations.size + (state.pendingRootGeneration > 0 ? 1 : 0),
+    recovery_attempts: state.recoveryAttempts,
+    recovery_max_attempts: config.recoveryMaxAttempts,
+    recovery_scheduled: state.recoveryTimer !== null,
+    last_recovery_attempt_at: state.lastRecoveryAttemptAt,
+    last_recovery_error: state.lastRecoveryError,
+    recovery_deadline_at: state.recoveryDeadlineAt,
+    stalled_deadline_at: state.stalledDeadlineAt,
+    build_timeout_ms: config.buildTimeoutMs,
   });
   state.get = (articlePath) => {
     const absoluteArticlePath = path.resolve(state.inputRoot, articlePath);
@@ -229,16 +554,33 @@ function createBuildState(input) {
     }
     return state.entries.get(normalizeMetadataPath(relativeArticlePath)) || null;
   };
-  state.stopRecovery = clearRecoveryTimer;
+  state.stopRecovery = clearTimers;
   return state;
+}
+
+function resetEleventyFileSystemSearch(eleventy) {
+  const search = eleventy?.fileSystemSearch;
+  if (!search) return false;
+  // Eleventy caches glob results across rebuilds. Watcher add/delete updates
+  // can be missed on some platforms/paths, so full builds re-scan the project.
+  if (search.inputs && typeof search.inputs === "object") search.inputs = {};
+  if (search.outputs && typeof search.outputs === "object") search.outputs = {};
+  if (search.promises && typeof search.promises === "object") search.promises = {};
+  return true;
 }
 
 function configureProjectDirectories(eleventyConfig, options, notify, buildState, watchRuntime) {
   if (!options.json) {
+    eleventyConfig.on("eleventy.beforeWatch", () => {
+      buildState?.beforeWatch?.();
+    });
     eleventyConfig.on("eleventy.before", (event) => {
       const incremental = buildState?.shouldUseIncrementalBuild?.() ?? event?.incremental === true;
       if (event && typeof event === "object") event.incremental = incremental;
-      if (!incremental) setIncrementalWatch(watchRuntime?.eleventy, false);
+      if (!incremental) {
+        setIncrementalWatch(watchRuntime?.eleventy, false);
+        resetEleventyFileSystemSearch(watchRuntime?.eleventy);
+      }
       buildState?.begin({ incremental });
     });
     eleventyConfig.on("eleventy.after", (event) => {
@@ -246,6 +588,9 @@ function configureProjectDirectories(eleventyConfig, options, notify, buildState
       buildState?.update(event?.results, { incremental });
       if (!incremental) enableIncrementalWatch(watchRuntime?.eleventy);
       notify(event);
+    });
+    eleventyConfig.on("eleventy.afterwatch", () => {
+      buildState?.afterWatch?.();
     });
   }
 }
@@ -363,9 +708,11 @@ function createLoopbackServer(outputRoot, buildState = { ready: true, building: 
   const server = http.createServer((request, response) => {
     const requestURL = new URL(request.url || "/", "http://127.0.0.1/");
     if (requestURL.pathname === READY_PATH || requestURL.pathname === LEGACY_READY_PATH) {
+      const status = buildState.status?.() || (buildState.ready ? "ready" : buildState.building ? "building" : "degraded");
       sendJSON(response, buildState.ready ? 200 : 503, {
-        status: buildState.ready ? "ready" : "building",
+        status,
         building: buildState.building,
+        ...buildState.diagnostics?.(),
       });
       return;
     }
@@ -384,14 +731,17 @@ function createLoopbackServer(outputRoot, buildState = { ready: true, building: 
       if (!buildState.ready) {
         if (metadata) {
           sendJSON(response, 200, {
+            ...buildState.diagnostics?.(),
             status: "stale",
             fresh: false,
-            ...buildState.diagnostics?.(),
             ...metadata,
           });
           return;
         }
-        sendJSON(response, 503, { status: "building", ...buildState.diagnostics?.() });
+        sendJSON(response, 503, {
+          ...buildState.diagnostics?.(),
+          status: buildState.status?.() || "building",
+        });
         return;
       }
       if (!metadata) {
@@ -495,7 +845,7 @@ async function closeServer(server) {
 async function main(argv = process.argv.slice(2)) {
   const options = parseArguments(argv);
   const Eleventy = getEleventyClass();
-  const buildState = options.json ? null : createBuildState(options.input);
+  const buildState = options.json ? null : createBuildState(options.input, options);
   const server = options.json ? null : createLoopbackServer(options.output, buildState);
   const watchRuntime = { eleventy: null };
   let stopping = false;
@@ -519,6 +869,15 @@ async function main(argv = process.argv.slice(2)) {
     await eleventy.init();
     enableIncrementalWatch(eleventy);
     await eleventy.watch();
+    const watcher = eleventy.watcher;
+    if (watcher && typeof watcher.on === "function" && typeof watcher.emit === "function") {
+      // Eleventy 3.1 handles add/change through watchRun but only deletes from
+      // its search cache on unlink. Schedule the same rebuild for deletions so
+      // removed articles/assets leave the preview output and metadata map.
+      watcher.on("unlink", (changedPath) => {
+        if (!stopping) watcher.emit("change", changedPath);
+      });
+    }
   } catch (error) {
     buildState?.stopRecovery?.();
     await closeServer(server);

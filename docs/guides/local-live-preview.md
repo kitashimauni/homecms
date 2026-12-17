@@ -111,7 +111,7 @@ Eleventy siteでは、対象siteのlock fileから検出したpackage manager経
   --host 127.0.0.1
 ```
 
-CMSのNodeラッパーはtemporary project-root overlayをcwdにしてEleventyのprogrammatic `watch`を実行します。overlayでは`content_dir`をshadow workspaceへ、`public_dir`をtemporary outputへ置き換え、package.json、node_modules、config、includes/layouts/data、その他のproject-root相対パスはproduction repositoryを参照します。HTTP配信とLiveReload WebSocketはCMS側のloopback serverが担当し、Eleventyの初回build前にlistenerを`127.0.0.1`へbindします。初回build完了後はEleventyのprogrammatic APIでincremental buildを有効にし、既知記事のfront matterが変わらない本文変更では変更ファイルと依存する出力だけを再処理します。front matter変更、記事の追加・削除、layout・data・configなど広い依存が疑われる変更はfull buildへ切り替え、collectionやglobal dataの結果を古いまま残しません。`/__homecms_ready`はbuild中に503、初回build完了後に200を返すため、重いsiteでも起動処理が固定秒数で同じbuildを繰り返しません。Eleventy標準Dev Serverの未指定hostや`HOST`環境変数には依存しません。
+CMSのNodeラッパーはtemporary project-root overlayをcwdにしてEleventyのprogrammatic `watch`を実行します。overlayでは`content_dir`をshadow workspaceへ、`public_dir`をtemporary outputへ置き換え、package.json、node_modules、config、includes/layouts/data、その他のproject-root相対パスはproduction repositoryを参照します。HTTP配信とLiveReload WebSocketはCMS側のloopback serverが担当し、Eleventyの初回build前にlistenerを`127.0.0.1`へbindします。初回build完了後はEleventyのprogrammatic APIでincremental buildを有効にし、既知記事のfront matterが変わらない本文変更では変更ファイルと依存する出力だけを再処理します。front matter変更、記事の追加・削除、layout・data・configなど広い依存が疑われる変更はfull buildへ切り替え、full build前にはEleventyのglob検索キャッシュを破棄して追加・削除ファイルを再走査し、collectionやglobal dataの結果を古いまま残しません。複数の変更が溜まった場合も1件でもfull build対象があればfull buildにします。`/__homecms_ready`はbuild中またはdegraded中に503、初回build完了後に200を返すため、重いsiteでも起動処理が固定秒数で同じbuildを繰り返しません。Eleventy標準Dev Serverの未指定hostや`HOST`環境変数には依存しません。
 
 process停止はgeneratorの`cmd.Wait()`完了を成功条件とし、temporary outputのfilesystem cleanup完了を待ちません。Unix/Linuxではgenerator commandを独立したprocess groupで、WindowsではJob Objectへ割り当てます。WindowsはJob割当まで子生成を抑止するためプロセスを一時停止して起動し、`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`でwrapper配下も含めて終了させます。Stop・idle cleanup・Git Sync reset・CMS shutdownの共通経路からgraceful stopを試み、grace period後も残る場合はUnixでは`SIGKILL`、WindowsではJob Objectの強制終了へ移行します。package managerや`mise`のwrapper配下にあるNode/Eleventyも同じtreeとして終了させ、stdio pipeを保持した孤児化で`Wait()`が無期限に待たないよう待機上限も設定します。停止時のtimeoutには親PIDとprocess groupまたはJob Objectをserver logへ記録します。workspaceが所有するEleventyのproject/outputはsite runtimeのStopまたはidle cleanupで削除し、process cleanupとの二重削除や次世代workspaceとの競合を避けます。workspace外のEleventy previewは起動ごとに一意なtemporary project rootを割り当て、停止後に所有projectだけを非同期cleanupします。cleanupの遅延・失敗はserver logへ記録しますが、generator processの停止失敗とは区別します。
 
@@ -119,6 +119,20 @@ Eleventy設定はoverlayのproject rootで通常どおり解決します。そ�
 repo外のabsolute pathや環境変数で指定された外部pathはこのfilesystem overlayの保証対象外です。
 
 初回buildとwatch rebuild後のmetadata URL解決の待機上限はデフォルト2分です。必要に応じて`HOMECMS_LOCAL_PREVIEW_STARTUP_TIMEOUT`へGoのduration（例: `5m`）を設定できます。Eleventyの初回build失敗時は同じ重いbuildを自動で繰り返さず、stderrの末尾を含む診断を返します。
+
+Eleventy wrapperのwatch recoveryとbuild監視は次の環境変数（またはwrapperの同名kebab-case CLI引数）で調整できます。値は正の整数ミリ秒/回数です。
+
+| 環境変数 | 既定値 | 説明 |
+|----------|--------|------|
+| `HOMECMS_ELEVENTY_RECOVERY_DELAY_MS` | `750` | invalidation後、最初の再通知までの待ち時間 |
+| `HOMECMS_ELEVENTY_RECOVERY_INTERVAL_MS` | `1000` | 再通知backoffの基準間隔 |
+| `HOMECMS_ELEVENTY_RECOVERY_MAX_ATTEMPTS` | `3` | 1回のrecovery episodeで行う再通知の上限回数 |
+| `HOMECMS_ELEVENTY_RECOVERY_MAX_BACKOFF_MS` | `5000` | 再通知backoffの上限 |
+| `HOMECMS_ELEVENTY_GENERATION_TIMEOUT_MS` | `15000` | 1世代のinvalidationが観測されるまでの上限 |
+| `HOMECMS_ELEVENTY_STALLED_TIMEOUT_MS` | `60000` | 連続invalidationを含むrecovery全体の上限 |
+| `HOMECMS_ELEVENTY_BUILD_TIMEOUT_MS` | `120000` | build開始からハング判定までの上限。正常な遅いbuildはこの値まで待つ |
+
+再通知は最新のpending generationへ集約し、上限回数・世代期限・全体のstalled期限のいずれかに達すると`degraded`になります。`degraded_reason`は`watch_recovery_exhausted`、`generation_timeout`、`stalled_timeout`、`build_timeout`、`build_failed`のいずれかです。degraded中は`/__homecms_ready`が503を返し、`/__homecms_metadata`は既知記事なら`status: stale`とdegraded情報を、未知記事なら503とdegraded情報を返します。次のbuildが開始・成功すると解除されます。`/__homecms_ready`とmetadataの診断JSONには`build_count`、`build_trigger`、`build_incremental`、`build_started_at`、`build_finished_at`、`build_duration_ms`、`last_build_outcome`、`recovery_attempts`、`recovery_scheduled`、`recovery_deadline_at`、`stalled_deadline_at`などが含まれます。degraded後も新しい編集でshadow fileが書き換わればwatcherのファイルイベントからbuildが再開でき、成功時に状態が解除されます。
 
 ## Reverse proxy / LiveReload
 

@@ -357,6 +357,205 @@ test("re-notifies the input root when invalidation has no specific path", async 
   }
 });
 
+function waitForCondition(predicate, timeoutMs = 2000) {
+  return new Promise((resolve, reject) => {
+    const deadline = Date.now() + timeoutMs;
+    const check = () => {
+      if (predicate()) {
+        resolve();
+        return;
+      }
+      if (Date.now() >= deadline) {
+        reject(new Error("Timed out waiting for condition"));
+        return;
+      }
+      setTimeout(check, 5);
+    };
+    check();
+  });
+}
+
+test("bounds watcher recovery with backoff and exposes a degraded state", async () => {
+  const input = fs.mkdtempSync(path.join(os.tmpdir(), "homecms-eleventy-recovery-limit-"));
+  const output = fs.mkdtempSync(path.join(os.tmpdir(), "homecms-eleventy-recovery-output-"));
+  const article = path.join(input, "posts", "one.md");
+  fs.mkdirSync(path.dirname(article), { recursive: true });
+  fs.writeFileSync(article, "# one\n");
+  const state = createBuildState(input, {
+    recoveryDelayMs: 10,
+    recoveryIntervalMs: 15,
+    recoveryMaxBackoffMs: 30,
+    recoveryMaxAttempts: 3,
+    generationTimeoutMs: 2000,
+    stalledTimeoutMs: 2000,
+    buildTimeoutMs: 5000,
+  });
+  const server = createLoopbackServer(output, state);
+  try {
+    state.invalidate("posts/one.md");
+    await waitForCondition(() => state.diagnostics().recovery_attempts >= 1);
+    const mtimeAfterFirstTouch = fs.statSync(article).mtimeMs;
+    await waitForCondition(() => state.diagnostics().degraded);
+    const diagnostics = state.diagnostics();
+    assert.equal(diagnostics.degraded_reason, "watch_recovery_exhausted");
+    assert.equal(diagnostics.recovery_attempts, 3);
+    assert.equal(state.status(), "degraded");
+    assert.equal(state.ready, false);
+    assert.equal(state.building, false);
+    assert.ok(fs.statSync(article).mtimeMs >= mtimeAfterFirstTouch);
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const mtimeAfterDegraded = fs.statSync(article).mtimeMs;
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(fs.statSync(article).mtimeMs, mtimeAfterDegraded, "recovery kept touching after degrading");
+
+    await listen(server, 0, "127.0.0.1");
+    const port = server.address().port;
+    const ready = await requestHTTP(port, "/__homecms_ready");
+    assert.equal(ready.statusCode, 503);
+    const readyBody = JSON.parse(ready.body);
+    assert.equal(readyBody.status, "degraded");
+    assert.equal(readyBody.degraded, true);
+    assert.equal(readyBody.degraded_reason, "watch_recovery_exhausted");
+    const metadata = await requestHTTP(port, "/__homecms_metadata?path=posts%2Fone.md");
+    assert.equal(metadata.statusCode, 503);
+    assert.equal(JSON.parse(metadata.body).status, "degraded");
+  } finally {
+    state.stopRecovery();
+    server.closeAll();
+    if (server.listening) await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(input, { recursive: true, force: true });
+    fs.rmSync(output, { recursive: true, force: true });
+  }
+});
+
+test("does not extend recovery schedule or stalled deadline across continuous invalidations", async () => {
+  const input = fs.mkdtempSync(path.join(os.tmpdir(), "homecms-eleventy-recovery-stalled-"));
+  const article = path.join(input, "posts", "one.md");
+  fs.mkdirSync(path.dirname(article), { recursive: true });
+  fs.writeFileSync(article, "# one\n");
+  const state = createBuildState(input, {
+    recoveryDelayMs: 80,
+    recoveryIntervalMs: 1000,
+    recoveryMaxBackoffMs: 1000,
+    recoveryMaxAttempts: 5,
+    generationTimeoutMs: 500,
+    stalledTimeoutMs: 500,
+    buildTimeoutMs: 5000,
+  });
+  try {
+    state.invalidate("posts/one.md");
+    for (let index = 0; index < 32; index += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      state.invalidate("posts/one.md");
+    }
+    const diagnostics = state.diagnostics();
+    assert.equal(diagnostics.degraded, true);
+    assert.equal(diagnostics.degraded_reason, "stalled_timeout");
+    assert.equal(diagnostics.recovery_attempts, 1);
+    assert.ok(diagnostics.pending_generation > 0);
+    assert.equal(state.ready, false);
+  } finally {
+    state.stopRecovery();
+    fs.rmSync(input, { recursive: true, force: true });
+  }
+});
+
+test("does not treat a normal slow build as failed and times out a hung build", async () => {
+  const input = fs.mkdtempSync(path.join(os.tmpdir(), "homecms-eleventy-build-timeout-"));
+  const article = path.join(input, "posts", "one.md");
+  fs.mkdirSync(path.dirname(article), { recursive: true });
+  fs.writeFileSync(article, "# one\n");
+  const state = createBuildState(input, {
+    recoveryDelayMs: 1000,
+    buildTimeoutMs: 80,
+    generationTimeoutMs: 5000,
+    stalledTimeoutMs: 5000,
+  });
+  const result = {
+    inputPath: article,
+    outputPath: "/output/posts/one/index.html",
+    url: "/posts/one/",
+  };
+  try {
+    state.begin();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(state.diagnostics().degraded, false);
+    assert.equal(state.diagnostics().build_in_progress, true);
+    state.update([result]);
+    assert.equal(state.ready, true);
+    assert.equal(state.diagnostics().last_build_outcome, "success");
+    assert.equal(state.diagnostics().build_trigger, "initial");
+
+    state.invalidate("posts/one.md");
+    state.begin();
+    assert.equal(state.diagnostics().build_trigger, "watch");
+    await waitForCondition(() => state.diagnostics().degraded);
+    let diagnostics = state.diagnostics();
+    assert.equal(diagnostics.degraded_reason, "build_timeout");
+    assert.equal(diagnostics.last_build_outcome, "timeout");
+    assert.equal(diagnostics.build_timed_out, true);
+    assert.equal(diagnostics.last_build_failure_reason, "build_timeout");
+    assert.equal(state.ready, false);
+    assert.equal(state.building, false);
+
+    state.update([result]);
+    diagnostics = state.diagnostics();
+    assert.equal(diagnostics.degraded, false);
+    assert.equal(diagnostics.last_build_outcome, "success");
+    assert.equal(state.ready, true);
+  } finally {
+    state.stopRecovery();
+    fs.rmSync(input, { recursive: true, force: true });
+  }
+});
+
+test("marks a failed watch build as degraded and clears it after a successful retry", () => {
+  const input = fs.mkdtempSync(path.join(os.tmpdir(), "homecms-eleventy-build-failure-"));
+  const article = path.join(input, "posts", "one.md");
+  fs.mkdirSync(path.dirname(article), { recursive: true });
+  fs.writeFileSync(article, "# one\n");
+  const state = createBuildState(input, { recoveryDelayMs: 1000, buildTimeoutMs: 5000 });
+  const handlers = {};
+  configureProjectDirectories(
+    { on(name, callback) { handlers[name] = callback; } },
+    { json: false },
+    () => {},
+    state,
+    { eleventy: null },
+  );
+  const result = { inputPath: article, outputPath: "/output/posts/one/index.html", url: "/posts/one/" };
+  try {
+    state.update([result]);
+    assert.equal(state.ready, true);
+
+    handlers["eleventy.beforeWatch"]();
+    handlers["eleventy.before"]({ incremental: false });
+    assert.equal(state.diagnostics().build_in_progress, true);
+    handlers["eleventy.afterwatch"]();
+    let diagnostics = state.diagnostics();
+    assert.equal(diagnostics.degraded, true);
+    assert.equal(diagnostics.degraded_reason, "build_failed");
+    assert.equal(diagnostics.last_build_outcome, "failed");
+    assert.equal(state.ready, false);
+    assert.equal(state.building, false);
+
+    handlers["eleventy.beforeWatch"]();
+    handlers["eleventy.before"]({ incremental: false });
+    assert.equal(state.diagnostics().degraded, false);
+    handlers["eleventy.after"]({ results: [result], incremental: false });
+    handlers["eleventy.afterwatch"]();
+    diagnostics = state.diagnostics();
+    assert.equal(diagnostics.degraded, false);
+    assert.equal(diagnostics.last_build_outcome, "success");
+    assert.equal(diagnostics.build_count, 2);
+    assert.equal(state.ready, true);
+  } finally {
+    state.stopRecovery();
+    fs.rmSync(input, { recursive: true, force: true });
+  }
+});
+
 test("serves stale metadata immediately after a resource invalidation", async () => {
   const input = fs.mkdtempSync(path.join(os.tmpdir(), "homecms-eleventy-resource-barrier-"));
   const output = fs.mkdtempSync(path.join(os.tmpdir(), "homecms-eleventy-resource-output-"));
@@ -508,6 +707,36 @@ test("only allows incremental builds for body-only changes to known articles", (
   }
 });
 
+test("requires full builds when multiple pending invalidations include a front matter change", () => {
+  const input = fs.mkdtempSync(path.join(os.tmpdir(), "homecms-eleventy-multi-invalidation-"));
+  const firstArticle = path.join(input, "posts", "one.md");
+  const secondArticle = path.join(input, "posts", "two.md");
+  fs.mkdirSync(path.dirname(firstArticle), { recursive: true });
+  fs.writeFileSync(firstArticle, "---\ntitle: One\n---\n\n# one\n");
+  fs.writeFileSync(secondArticle, "---\ntitle: Two\n---\n\n# two\n");
+  const state = createBuildState(input);
+  try {
+    state.update([
+      { inputPath: firstArticle, outputPath: "/output/posts/one/index.html", url: "/posts/one/" },
+      { inputPath: secondArticle, outputPath: "/output/posts/two/index.html", url: "/posts/two/" },
+    ]);
+    state.invalidate("posts/one.md");
+    fs.writeFileSync(firstArticle, "---\ntitle: One changed\n---\n\n# one\n");
+    state.invalidate("posts/two.md");
+    fs.writeFileSync(secondArticle, "---\ntitle: Two\n---\n\n# two body\n");
+    assert.equal(state.shouldUseIncrementalBuild(), false);
+
+    state.invalidate("posts/one.md");
+    fs.writeFileSync(firstArticle, "---\ntitle: One changed\n---\n\n# one body\n");
+    state.invalidate("posts/two.md");
+    fs.writeFileSync(secondArticle, "---\ntitle: Two\n---\n\n# two body again\n");
+    assert.equal(state.shouldUseIncrementalBuild(), true);
+  } finally {
+    state.stopRecovery();
+    fs.rmSync(input, { recursive: true, force: true });
+  }
+});
+
 test("resolves a real Eleventy 3.x project in JSON mode", { skip: !hasRealEleventy() }, () => {
   const fixture = createEleventyFixture();
   try {
@@ -577,6 +806,85 @@ test("builds a clean overlay fixture without modifying production output", { ski
   }
 });
 
+test("converges added, deleted, multiple and asset changes with real Eleventy", { skip: !hasRealEleventy() }, async () => {
+  const fixture = createEleventyFixture();
+  const secondArticle = path.join(fixture.input, "posts", "two.md");
+  const thirdArticle = path.join(fixture.input, "posts", "three.md");
+  let child;
+  try {
+    fs.writeFileSync(secondArticle, "---\ntitle: Two\npermalink: /custom/two/\n---\n\n# two\n");
+    const port = await availablePort();
+    const script = path.resolve(__dirname, "eleventy-local-preview.cjs");
+    child = childProcess.spawn(process.execPath, [
+      script,
+      "--serve",
+      "--input", "src",
+      "--output", fixture.output,
+      "--port", String(port),
+      "--host", "127.0.0.1",
+    ], { cwd: fixture.project, stdio: ["ignore", "pipe", "pipe"] });
+    await waitForHTTP(port, "/custom/two/");
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const reloadSocket = await connectReloadSocket(port);
+    try {
+      const multiReload = waitForReload(reloadSocket);
+      await requestHTTP(port, "/__homecms_invalidate?path=posts%2Ftwo.md", "POST");
+      await requestHTTP(port, "/__homecms_invalidate?path=posts%2Fthree.md", "POST");
+      fs.writeFileSync(secondArticle, "---\ntitle: Two Updated\npermalink: /custom/two/\n---\n\n# two updated\n");
+      fs.writeFileSync(thirdArticle, "---\ntitle: Three\npermalink: /custom/three/\n---\n\n# three\n");
+      await multiReload;
+      const addedPage = await waitForHTTP(port, "/custom/three/");
+      assert.match(addedPage.body, /three/);
+      const updatedIndex = await waitForHTTP(port, "/");
+      assert.match(updatedIndex.body, /Two Updated/);
+      assert.match(updatedIndex.body, /\/custom\/three\//);
+      assert.equal(JSON.parse((await requestHTTP(port, "/__homecms_metadata?path=posts%2Fthree.md")).body).url, "/custom/three/");
+
+      const deleteReload = waitForReload(reloadSocket);
+      await requestHTTP(port, "/__homecms_invalidate?path=posts%2Ftwo.md", "POST");
+      fs.rmSync(secondArticle);
+      await requestHTTP(port, "/__homecms_invalidate?path=posts%2Ftwo.md", "POST");
+      await deleteReload;
+      await waitForHTTPStatus(port, "/__homecms_metadata?path=posts%2Ftwo.md", 404);
+      const deletedIndex = await waitForHTTP(port, "/");
+      assert.doesNotMatch(deletedIndex.body, /\/custom\/two\//);
+      assert.match(deletedIndex.body, /\/custom\/three\//);
+
+      const assetReload = waitForReload(reloadSocket);
+      await requestHTTP(port, "/__homecms_invalidate?path=images%2Fsource.txt", "POST");
+      fs.writeFileSync(path.join(fixture.input, "images", "source.txt"), "updated asset\n");
+      await assetReload;
+      await new Promise((resolve, reject) => {
+        const deadline = Date.now() + 10000;
+        const check = () => {
+          try {
+            if (fs.readFileSync(path.join(fixture.output, "images", "source.txt"), "utf8") === "updated asset\n") {
+              resolve();
+              return;
+            }
+          } catch (_) {
+            // Output may be briefly unavailable while Eleventy rewrites it.
+          }
+          if (Date.now() >= deadline) {
+            reject(new Error("Timed out waiting for updated passthrough asset"));
+            return;
+          }
+          setTimeout(check, 50);
+        };
+        check();
+      });
+    } finally {
+      reloadSocket.destroy();
+    }
+  } finally {
+    if (child) {
+      child.kill();
+      await waitForExit(child);
+    }
+    removeEleventyFixture(fixture);
+  }
+});
+
 test("starts real Eleventy serve and broadcasts LiveReload", { skip: !hasRealEleventy() }, async () => {
   const fixture = createEleventyFixture();
   const secondArticle = path.join(fixture.input, "posts", "two.md");
@@ -638,6 +946,14 @@ test("starts real Eleventy serve and broadcasts LiveReload", { skip: !hasRealEle
     const bodyIndex = await waitForHTTP(port, "/");
     assert.match(bodyIndex.body, /\/custom\/one\//);
     assert.match(bodyIndex.body, /\/custom\/two\//);
+    const bodyReady = JSON.parse((await requestHTTP(port, "/__homecms_ready")).body);
+    assert.equal(bodyReady.status, "ready");
+    assert.equal(bodyReady.degraded, false);
+    assert.equal(bodyReady.last_build_outcome, "success");
+    assert.equal(bodyReady.build_incremental, true);
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    const idleReady = JSON.parse((await requestHTTP(port, "/__homecms_ready")).body);
+    assert.equal(idleReady.build_count, bodyReady.build_count, "preview output triggered an extra build");
 
     const frontMatterReload = waitForReload(reloadSocket);
     await requestHTTP(port, "/__homecms_invalidate?path=posts%2Fone.md", "POST");
