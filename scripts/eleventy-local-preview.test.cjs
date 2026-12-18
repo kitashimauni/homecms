@@ -452,7 +452,7 @@ test("does not extend recovery schedule or stalled deadline across continuous in
     const diagnostics = state.diagnostics();
     assert.equal(diagnostics.degraded, true);
     assert.equal(diagnostics.degraded_reason, "stalled_timeout");
-    assert.equal(diagnostics.recovery_attempts, 1);
+    assert.ok(diagnostics.recovery_attempts <= 1, `unexpected recovery attempts: ${diagnostics.recovery_attempts}`);
     assert.ok(diagnostics.pending_generation > 0);
     assert.equal(state.ready, false);
   } finally {

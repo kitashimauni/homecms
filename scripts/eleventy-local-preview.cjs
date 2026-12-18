@@ -206,7 +206,13 @@ function createBuildState(input, options = {}) {
     let effectiveDelay = delay;
     if (state.recoveryDeadlineAt > 0) {
       const remaining = state.recoveryDeadlineAt - Date.now();
-      effectiveDelay = remaining <= 0 ? 0 : Math.min(delay, remaining);
+      if (remaining <= 0) {
+        effectiveDelay = 0;
+      } else if (delay >= remaining) {
+        // Land just after the deadline so timer-wheel rounding cannot trigger
+        // one extra notification right at the boundary.
+        effectiveDelay = remaining + 2;
+      }
     }
     state.recoveryTimer = setTimeout(recover, effectiveDelay);
     state.recoveryTimer.unref?.();
