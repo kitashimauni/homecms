@@ -7,11 +7,17 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
 
+// Admit only configured sites, before decoding or allocating request bodies.
+var previewContentSlots sync.Map
+
 type localPreviewContentRequest struct {
+	ClientID    string                 `json:"client_id,omitempty"`
 	Revision    uint64                 `json:"revision"`
 	Path        string                 `json:"path"`
 	Content     string                 `json:"content,omitempty"`
@@ -30,9 +36,29 @@ func UpdateLocalPreviewContent(c *gin.Context) {
 		ErrorConflict(c, "Local Live Preview is disabled for this site")
 		return
 	}
+	value, _ := previewContentSlots.LoadOrStore(runtime.ID, make(chan struct{}, 4))
+	slots := value.(chan struct{})
+	select {
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
+	default:
+		c.Header("Retry-After", "1")
+		c.AbortWithStatus(http.StatusTooManyRequests)
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 8<<20)
 	var req localPreviewContentRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			c.AbortWithStatus(http.StatusRequestEntityTooLarge)
+			return
+		}
 		ErrorBadRequest(c, "Invalid JSON")
+		return
+	}
+	if len(req.ClientID) > 64 {
+		ErrorBadRequest(c, "Invalid preview client ID")
 		return
 	}
 	if strings.TrimSpace(req.Path) == "" || req.Revision == 0 {
@@ -64,11 +90,20 @@ func UpdateLocalPreviewContent(c *gin.Context) {
 		ErrorInternal(c, "Local preview workspace is unavailable")
 		return
 	}
-	workspace, created, applied, err := workspaceManager.UpdateWithBeforeWrite(runtime, req.Path, req.Revision, finalContent, func() error {
+	updateCtx, finish := context.WithTimeout(c.Request.Context(), 15*time.Second)
+	defer finish()
+	workspace, created, applied, err := workspaceManager.UpdateFromClient(updateCtx, req.ClientID, runtime, req.Path, req.Revision, finalContent, func() error {
+		if err := updateCtx.Err(); err != nil {
+			return err
+		}
 		return services.DefaultLocalPreviewManager().InvalidateArticleURL(runtime, req.Path)
 	})
 	if err != nil {
-		if errors.Is(err, services.ErrLocalPreviewCleanupTransition) {
+		if errors.Is(err, services.ErrLocalPreviewStaleUpdate) {
+			ErrorConflict(c, "Superseded preview update")
+			return
+		}
+		if errors.Is(err, services.ErrLocalPreviewCleanupTransition) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			c.AbortWithStatus(http.StatusServiceUnavailable)
 			return
 		}

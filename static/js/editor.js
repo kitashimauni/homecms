@@ -1,3 +1,4 @@
+import { createLocalPreviewQueue } from './local_preview_queue.js';
 import * as API from './api.js';
 import * as UI from './ui.js';
 
@@ -20,7 +21,10 @@ let gitSyncInProgress = false;
 let articleResetInProgress = false;
 let articleRevisionConflictPath = "";
 let articlePathChangeListener = null;
-const localPreviewInflight = new Set();
+const localPreviewQueue = createLocalPreviewQueue();
+// This token only scopes ordering. Never share it across tabs or page loads.
+let localPreviewClientID;
+let localPreviewSequence = 0;
 
 const PREVIEW_DEBOUNCE_MS = 180;
 const LOCAL_PREVIEW_DEBOUNCE_MS = 250;
@@ -395,10 +399,16 @@ export async function refreshLocalLivePreview({ allowDuringArticleReset = false 
     const payload = getPayload();
     const frontMatterKey = JSON.stringify(payload.frontmatter ?? null);
 
-    const request = API.updateLocalPreviewContent(payload, revision);
-    localPreviewInflight.add(request);
+    const siteID = API.getCurrentSite();
+    localPreviewClientID ??= createDraftUUID(globalThis.crypto);
+    const sequence = ++localPreviewSequence;
+    const request = localPreviewQueue.enqueue(() => {
+        if (siteID !== API.getCurrentSite()) return null;
+        return API.updateLocalPreviewContent({ ...payload, client_id: localPreviewClientID }, sequence);
+    });
     try {
         const result = await request;
+        if (result === null) return null;
         if (
             requestPath !== currentPath ||
             articleGeneration !== articleLoadGeneration ||
@@ -411,16 +421,14 @@ export async function refreshLocalLivePreview({ allowDuringArticleReset = false 
     } catch (e) {
         console.error("[LocalPreview] Update failed:", e);
         throw e;
-    } finally {
-        localPreviewInflight.delete(request);
     }
 }
 
 // Destructive article/site operations must wait for preview writes that have
 // already been sent. The site-scoped workspace stays alive across deletion,
 // so a late update must not recreate a removed article.
-export function waitForLocalPreviewUpdates(pending = localPreviewInflight) {
-    return Promise.allSettled(Array.from(pending));
+export function waitForLocalPreviewUpdates(pending) {
+    return pending ? Promise.allSettled(Array.from(pending)) : localPreviewQueue.drain();
 }
 
 // Stop is destructive for the site-scoped runtime. Cancel delayed writes and
@@ -463,8 +471,8 @@ export function isGitSyncInProgress() {
 
 // Article switching cancels the debounce timer, so explicitly send the
 // current editor payload after the previous preview writes have settled.
-// Keeping the pending set shared lets the final wait include this flush too.
-export async function flushLocalPreviewBeforeArticleSwitch(flush = refreshLocalLivePreview, pending = localPreviewInflight) {
+// Drain the queue again after the flush in case another edit arrived.
+export async function flushLocalPreviewBeforeArticleSwitch(flush = refreshLocalLivePreview, pending) {
     await waitForLocalPreviewUpdates(pending);
     await flush();
     await waitForLocalPreviewUpdates(pending);
