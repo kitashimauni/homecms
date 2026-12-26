@@ -154,20 +154,40 @@ function connectReloadSocket(port) {
   });
 }
 
-function waitForReload(socket) {
+function waitForReload(socket, phase) {
   return new Promise((resolve, reject) => {
-    const deadline = setTimeout(() => reject(new Error("Timed out waiting for Eleventy LiveReload")), 15000);
-    const onData = (chunk) => {
-      if (chunk.toString("utf8").includes('"type":"eleventy.reload"')) {
-        clearTimeout(deadline);
-        socket.off("data", onData);
-        resolve();
-      }
+    const marker = '"type":"eleventy.reload"';
+    let tail = "";
+    const finish = (error) => {
+      clearTimeout(deadline);
+      socket.off("data", onData);
+      socket.off("error", finish);
+      socket.off("close", onClose);
+      if (error) reject(error);
+      else resolve();
     };
+    const onClose = () => finish(new Error(`LiveReload closed during ${phase}`));
+    const onData = (chunk) => {
+      const data = tail + chunk.toString("latin1");
+      if (data.includes(marker)) return finish();
+      // TCP can split the notification anywhere, including inside the marker.
+      tail = data.slice(1 - marker.length);
+    };
+    const deadline = setTimeout(() => finish(new Error(`Timed out waiting for Eleventy LiveReload: ${phase}`)), 15000);
     socket.on("data", onData);
-    socket.once("error", reject);
+    socket.once("error", finish);
+    socket.once("close", onClose);
   });
 }
+
+test("LiveReload handles a split notification and releases listeners", async () => {
+  const socket = new (require("node:events").EventEmitter)();
+  const reload = waitForReload(socket, "split frame");
+  socket.emit("data", Buffer.from('{"type":"eleven'));
+  socket.emit("data", Buffer.from('ty.reload"}'));
+  await reload;
+  assert.deepEqual(socket.eventNames(), []);
+});
 
 test("registers Eleventy hooks on the Programmatic API UserConfig", () => {
   const handlers = {};
@@ -838,7 +858,7 @@ test("converges added, deleted, multiple and asset changes with real Eleventy", 
     await new Promise((resolve) => setTimeout(resolve, 250));
     const reloadSocket = await connectReloadSocket(port);
     try {
-      const multiReload = waitForReload(reloadSocket);
+      const multiReload = waitForReload(reloadSocket, "multiple articles");
       await requestHTTP(port, "/__homecms_invalidate?path=posts%2Ftwo.md", "POST");
       await requestHTTP(port, "/__homecms_invalidate?path=posts%2Fthree.md", "POST");
       fs.writeFileSync(secondArticle, "---\ntitle: Two Updated\npermalink: /custom/two/\n---\n\n# two updated\n");
@@ -851,7 +871,7 @@ test("converges added, deleted, multiple and asset changes with real Eleventy", 
       assert.match(updatedIndex.body, /\/custom\/three\//);
       assert.equal(JSON.parse((await requestHTTP(port, "/__homecms_metadata?path=posts%2Fthree.md")).body).url, "/custom/three/");
 
-      const deleteReload = waitForReload(reloadSocket);
+      const deleteReload = waitForReload(reloadSocket, "delete");
       await requestHTTP(port, "/__homecms_invalidate?path=posts%2Ftwo.md", "POST");
       fs.rmSync(secondArticle);
       await requestHTTP(port, "/__homecms_invalidate?path=posts%2Ftwo.md", "POST");
@@ -861,7 +881,14 @@ test("converges added, deleted, multiple and asset changes with real Eleventy", 
       assert.doesNotMatch(deletedIndex.body, /\/custom\/two\//);
       assert.match(deletedIndex.body, /\/custom\/three\//);
 
-      const assetReload = waitForReload(reloadSocket);
+      // A post-delete invalidation may arrive after the unlink build. No
+      // further file event will occur, so recovery must schedule a rebuild.
+      const recovered = waitForReload(reloadSocket, "late delete invalidation");
+      await requestHTTP(port, "/__homecms_invalidate?path=posts%2Ftwo.md", "POST");
+      await recovered;
+      await waitForHTTPStatus(port, "/__homecms_metadata?path=posts%2Ftwo.md", 404);
+
+      const assetReload = waitForReload(reloadSocket, "asset");
       await requestHTTP(port, "/__homecms_invalidate?path=images%2Fsource.txt", "POST");
       fs.writeFileSync(path.join(fixture.input, "images", "source.txt"), "updated asset\n");
       await assetReload;
@@ -943,7 +970,7 @@ test("starts real Eleventy serve and broadcasts LiveReload", { skip: !hasRealEle
     assert.equal(secondMetadata.statusCode, 200);
     assert.equal(JSON.parse(secondMetadata.body).url, "/custom/two/");
     reloadSocket = await connectReloadSocket(port);
-    const bodyReload = waitForReload(reloadSocket);
+    const bodyReload = waitForReload(reloadSocket, "body");
     const invalidated = await requestHTTP(port, "/__homecms_invalidate?path=posts%2Fone.md", "POST");
     assert.equal(invalidated.statusCode, 202);
     const invalidatedMetadata = await requestHTTP(port, "/__homecms_metadata?path=posts%2Fone.md");
@@ -966,7 +993,7 @@ test("starts real Eleventy serve and broadcasts LiveReload", { skip: !hasRealEle
     const idleReady = JSON.parse((await requestHTTP(port, "/__homecms_ready")).body);
     assert.equal(idleReady.build_count, bodyReady.build_count, "preview output triggered an extra build");
 
-    const frontMatterReload = waitForReload(reloadSocket);
+    const frontMatterReload = waitForReload(reloadSocket, "front matter");
     await requestHTTP(port, "/__homecms_invalidate?path=posts%2Fone.md", "POST");
     const updatedArticle = ["---", "title: Changed", "permalink: /custom/changed/", "---", "", "# {{ title }}", ""].join("\n");
     fs.writeFileSync(fixture.article, updatedArticle);
