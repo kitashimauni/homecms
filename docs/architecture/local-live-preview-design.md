@@ -299,3 +299,9 @@ Stop時はgenerator process groupの停止と`cmd.Wait()`完了後にworkspace�
 - internal generator serverはloopback bindのみ
 - TLS/DNS credentialをCMSへ要求しない
 - Local Live Previewはrepository内generator codeを実行するため、Markdown本文プレビューより広いtrust boundaryである
+
+### Eleventyの配信とビルド停止
+
+同期処理でNodeのイベントループが停止した場合に備え、独立したWorkerでも同じビルド期限を監視する。通常の成功、watch失敗通知、監視終了時には解除する。期限からさらに5秒間通知がなければNodeを強制終了する。失敗通知自体が届かないケースはハングと区別できない。
+
+HTTPは同時96接続までとし、HEADは本文を読まない。HTMLはUTF-8のバイト列のまま終端タグを探し、reloadタグを挿入して転送する。WebSocketは32接続までとし、書き込みが詰まれば切断する。切断した画面は手動reloadで再接続できる。60秒ごとにstderrへpreview_sampleとしてbuild回数・時間・世代・再通知回数・接続数・Nodeメモリを出す。Go側のプロセス出力保持は有限であり、長期保存は保証しない。

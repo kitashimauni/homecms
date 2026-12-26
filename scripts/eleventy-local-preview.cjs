@@ -4,6 +4,7 @@
 
 const crypto = require("node:crypto");
 const fs = require("node:fs");
+const { pipeline } = require("node:stream");
 const http = require("node:http");
 const path = require("node:path");
 const { createRequire } = require("node:module");
@@ -166,6 +167,7 @@ function createBuildState(input, options = {}) {
     }
   };
   const clearBuildTimer = () => {
+    if (state.activeBuild) options.watchdog?.postMessage(0);
     if (state.buildTimer !== null) {
       clearTimeout(state.buildTimer);
       state.buildTimer = null;
@@ -267,7 +269,7 @@ function createBuildState(input, options = {}) {
     scheduleRecoveryTimer(backoff);
   };
   const scheduleBuildTimeout = (buildSequence) => {
-    clearBuildTimer();
+    options.watchdog?.postMessage(config.buildTimeoutMs);
     state.buildTimer = setTimeout(() => {
       state.buildTimer = null;
       if (!state.activeBuild || state.activeBuild.sequence !== buildSequence) return;
@@ -371,7 +373,7 @@ function createBuildState(input, options = {}) {
       state.lastBuildDurationMs = current - active.startedAt;
     }
     const entries = incremental && state.hasCompletedBuild
-      ? new Map(state.entries)
+      ? state.entries
       : new Map();
     const updatedPaths = new Set();
     for (const result of Array.isArray(results) ? results : []) {
@@ -659,11 +661,60 @@ function findOutputFile(outputRoot, pathname) {
   return { error: 404 };
 }
 
-function injectReloadScript(body) {
-  const tag = `<script src="${RELOAD_SCRIPT_PATH}"></script>`;
-  if (body.includes("</head>")) return body.replace("</head>", `${tag}</head>`);
-  if (body.includes("</body>")) return body.replace("</body>", `${tag}</body>`);
-  return `${body}${tag}`;
+// Search only for ASCII tags. Keep bytes intact even when UTF-8 code
+// points straddle either the file chunk boundary or the six-byte overlap.
+async function* injectReloadScript(source) {
+  const tag = Buffer.from(`<script src="${RELOAD_SCRIPT_PATH}"></script>`);
+  let tail = Buffer.alloc(0);
+  let injected = false;
+  for await (const chunk of source) {
+    if (injected) {
+      yield chunk;
+      continue;
+    }
+    const body = tail.length ? Buffer.concat([tail, chunk]) : chunk;
+    const head = body.indexOf("</head>");
+    const end = body.indexOf("</body>");
+    const index = head < 0 ? end : end < 0 ? head : Math.min(head, end);
+    if (index >= 0) {
+      yield body.subarray(0, index);
+      yield tag;
+      yield body.subarray(index);
+      injected = true;
+    } else {
+      yield body.subarray(0, -6);
+      tail = Buffer.from(body.subarray(-6));
+    }
+  }
+  if (!injected) {
+    yield tail;
+    yield tag;
+  }
+}
+
+async function serveOutput(request, response, filePath) {
+  let file;
+  try {
+    file = await fs.promises.open(filePath, "r");
+    const info = await file.stat();
+    if (!info.isFile()) throw new Error("Missing output");
+    const type = contentType(filePath);
+    const html = type.startsWith("text/html");
+    if (response.destroyed) return;
+    response.setHeader("Cache-Control", "no-store");
+    response.setHeader("Content-Type", type);
+    if (!html) response.setHeader("Content-Length", info.size);
+    if (request.method === "HEAD") return response.end();
+    const source = file.createReadStream();
+    file = undefined; // pipeline owns the descriptor, including on disconnect.
+    if (html) pipeline(source, injectReloadScript, response, () => {});
+    else pipeline(source, response, () => {});
+  } catch (_) {
+    if (!response.headersSent) response.writeHead(404);
+    response.end();
+  } finally {
+    await file?.close().catch(() => {});
+  }
 }
 
 function websocketFrame(message) {
@@ -759,19 +810,10 @@ function createLoopbackServer(outputRoot, buildState = { ready: true, building: 
       return;
     }
 
-    let body = fs.readFileSync(match.filePath);
-    const type = contentType(match.filePath);
-    if (type.startsWith("text/html")) {
-      body = Buffer.from(injectReloadScript(body.toString("utf8")));
-    }
-    response.writeHead(200, {
-      "Cache-Control": "no-store",
-      "Content-Length": body.length,
-      "Content-Type": type,
-    });
-    if (request.method !== "HEAD") response.end(body);
-    else response.end();
+    void serveOutput(request, response, match.filePath);
   });
+  server.maxConnections = 96;
+  server.setTimeout(30000);
 
   server.on("upgrade", (request, socket) => {
     const requestURL = new URL(request.url || "/", "http://127.0.0.1/");
@@ -781,7 +823,12 @@ function createLoopbackServer(outputRoot, buildState = { ready: true, building: 
       return;
     }
     const accept = crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+    if (clients.size >= 32) return socket.destroy();
     clients.add(socket);
+    socket.setTimeout(0);
+    // The reload channel is one-way. Consume close frames and reject input.
+    socket.once("data", () => socket.destroy());
+    socket.once("end", () => socket.destroy());
     socket.write([
       "HTTP/1.1 101 Switching Protocols",
       "Upgrade: websocket",
@@ -796,10 +843,11 @@ function createLoopbackServer(outputRoot, buildState = { ready: true, building: 
   server.broadcast = (message) => {
     const frame = websocketFrame(message);
     for (const client of clients) {
-      if (!client.destroyed) client.write(frame);
+      if (!client.destroyed && !client.write(frame)) client.destroy();
     }
   };
 
+  server.clientCount = () => clients.size;
   server.closeAll = () => {
     for (const client of clients) client.destroy();
     clients.clear();
@@ -833,11 +881,26 @@ async function closeServer(server) {
 async function main(argv = process.argv.slice(2)) {
   const options = parseArguments(argv);
   const Eleventy = getEleventyClass();
-  const buildState = options.json ? null : createBuildState(options.input, options);
+  // A synchronous plugin can block the main thread, including its timers.
+  const watchdog = options.json ? null : new (require("node:worker_threads").Worker)(
+    path.join(__dirname, "eleventy-build-watchdog.cjs")
+  );
+  watchdog?.unref();
+  const buildState = options.json ? null : createBuildState(options.input, { ...options, watchdog });
   const server = options.json ? null : createLoopbackServer(options.output, buildState);
   const watchRuntime = { eleventy: null };
   let stopping = false;
   const notify = () => server?.broadcast({ type: "eleventy.reload", ...buildState?.diagnostics?.() });
+  server?.on("listening", () => {
+    const timer = setInterval(() => {
+      console.error(JSON.stringify({
+        event: "preview_sample", pid: process.pid, clients: server.clientCount(),
+        ...buildState.diagnostics(), ...process.memoryUsage(),
+      }));
+    }, 60000);
+    timer.unref();
+    server.once("close", () => clearInterval(timer));
+  });
   if (server) await listen(server, options.port, options.host);
   const eleventy = new Eleventy(options.input, options.output, {
     source: "script",

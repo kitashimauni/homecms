@@ -1014,3 +1014,66 @@ test("root and multiple paths require full builds and partial results keep stale
   state.update([a, b]);
   assert.equal(state.ready, true);
 });
+
+test("streams assets and split HTML tags, HEAD skips body, slow socket is evicted", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "homecms-stream-"));
+  const server = createLoopbackServer(root);
+  try {
+    fs.writeFileSync(path.join(root, "a.png"), Buffer.alloc(1024 * 1024, 1));
+    const prefix = "a".repeat(65534);
+    fs.writeFileSync(path.join(root, "index.html"), prefix + "</head>");
+    await listen(server, 0, "127.0.0.1");
+    const url = "http://127.0.0.1:" + server.address().port;
+    const head = await fetch(url + "/a.png", { method: "HEAD" });
+    assert.equal(head.headers.get("content-length"), "1048576");
+    assert.equal((await head.arrayBuffer()).byteLength, 0);
+    assert.equal((await (await fetch(url + "/a.png")).arrayBuffer()).byteLength, 1048576);
+    assert.equal(await (await fetch(url)).text(), prefix + '<script src="/__homecms_reload.js"></script></head>');
+    const tag = '<script src="/__homecms_reload.js"></script>';
+    for (const content of ["hello😀12345", prefix + "😀日本語</body>", "😀12345</head>"]) {
+      fs.writeFileSync(path.join(root, "index.html"), content);
+      const expected = content.includes("</") ? content.replace("</", tag + "</") : content + tag;
+      assert.deepEqual(Buffer.from(await (await fetch(url)).arrayBuffer()), Buffer.from(expected));
+    }
+    const socket = new (require("node:events").EventEmitter)();
+    socket.setTimeout = () => {};
+    socket.write = () => false;
+    socket.destroy = () => socket.emit("close");
+    server.emit("upgrade", { url: "/__homecms_live_reload", headers: { "sec-websocket-key": "abc" } }, socket);
+    assert.equal(server.clientCount(), 1);
+    server.broadcast({ type: "eleventy.reload" });
+    assert.equal(server.clientCount(), 0);
+  } finally {
+    server.closeAll();
+    server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("ordinary failure disarms the watchdog even after a missed after hook", () => {
+  const messages = [];
+  const state = createBuildState(".", { buildTimeoutMs: 50, watchdog: { postMessage: n => messages.push(n) } });
+  state.beforeWatch();
+  state.begin();
+  state.afterWatch();
+  assert.deepEqual(messages, [50, 0]);
+  assert.equal(state.diagnostics().last_build_outcome, "failed");
+  state.begin();
+  state.update([]);
+  assert.deepEqual(messages, [50, 0, 50, 0]);
+});
+
+test("watchdog terminates a synchronously stalled build in a separate process", {
+  skip: process.platform === "win32",
+}, () => {
+  const child = childProcess.spawnSync(process.execPath, ["-e", `
+    const { Worker } = require("node:worker_threads");
+    const { createBuildState } = require("./eleventy-local-preview.cjs");
+    const watchdog = new Worker("./eleventy-build-watchdog.cjs");
+    createBuildState(".", { buildTimeoutMs: 50, watchdog }).begin();
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+  `], { cwd: __dirname, timeout: 12000, encoding: "utf8" });
+  assert.ifError(child.error);
+  assert.equal(child.signal, "SIGKILL", child.stderr);
+  assert.match(child.stderr, /Eleventy build timeout/);
+});
