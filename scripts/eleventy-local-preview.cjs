@@ -4,6 +4,7 @@
 
 const crypto = require("node:crypto");
 const fs = require("node:fs");
+const { pipeline } = require("node:stream");
 const http = require("node:http");
 const path = require("node:path");
 const { createRequire } = require("node:module");
@@ -84,7 +85,24 @@ function readFrontMatter(filePath) {
   }
 }
 
-function createBuildState(input) {
+function boundedNumber(value, fallback, max) {
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n > 0 && n <= max ? n : fallback;
+}
+
+function createBuildState(input, {
+  attempts = boundedNumber(process.env.HOMECMS_WATCH_ATTEMPTS, 3, 10),
+  buildTimeout = boundedNumber(process.env.HOMECMS_BUILD_TIMEOUT_MS, 120000, 3600000),
+  stallTimeout = boundedNumber(process.env.HOMECMS_WATCH_STALL_MS, 300000, 7200000),
+  watchdog,
+} = {}) {
+  let active = false;
+  let activePath = "";
+  let retry = 0;
+  let deadline;
+  let buildTimer;
+  let startedAt;
+  let multiplePaths = false;
   const state = {
     inputRoot: path.resolve(process.cwd(), input),
     ready: false,
@@ -99,6 +117,9 @@ function createBuildState(input) {
     hasCompletedBuild: false,
     buildIncremental: false,
     recoveryTimer: null,
+    degraded: "",
+    buildDuration: 0,
+    builds: 0,
   };
   const clearRecoveryTimer = () => {
     if (state.recoveryTimer !== null) {
@@ -106,11 +127,21 @@ function createBuildState(input) {
       state.recoveryTimer = null;
     }
   };
+  const degrade = (reason) => {
+    clearRecoveryTimer();
+    clearTimeout(deadline);
+    deadline = undefined;
+    state.degraded = reason;
+    state.ready = false;
+    state.building = false;
+  };
   const scheduleRecovery = () => {
-    if (state.recoveryTimer !== null) return;
+    if (active || state.degraded || state.recoveryTimer !== null) return;
     const recover = () => {
       state.recoveryTimer = null;
-      if (state.ready || state.activeBuildGeneration >= state.invalidationGeneration || !state.invalidationPath) return;
+      if (active || state.ready || state.degraded || !state.invalidationPath) return;
+      if (retry >= attempts) return degrade("watch_missing");
+      retry++;
       try {
         const inputRoot = path.resolve(state.inputRoot);
         let recoveryPath = path.resolve(inputRoot, state.invalidationPath);
@@ -124,23 +155,33 @@ function createBuildState(input) {
         }
         fs.utimesSync(recoveryPath, new Date(), new Date());
       } catch (_) {
-        // The update may still be writing the file. Keep retrying until a
-        // build observes the invalidation or the process is stopped.
+        // A concurrent write still consumes one attempt.
       }
-      state.recoveryTimer = setTimeout(recover, WATCH_RECOVERY_INTERVAL_MS);
-      state.recoveryTimer.unref?.();
+      scheduleRecovery();
     };
-    state.recoveryTimer = setTimeout(recover, WATCH_RECOVERY_DELAY_MS);
+    const delay = retry ? WATCH_RECOVERY_INTERVAL_MS * 2 ** (retry - 1) : WATCH_RECOVERY_DELAY_MS;
+    state.recoveryTimer = setTimeout(recover, delay);
     state.recoveryTimer.unref?.();
   };
   state.begin = ({ incremental = false } = {}) => {
+    clearRecoveryTimer();
+    clearTimeout(buildTimer);
+    active = true;
+    activePath = state.invalidationPath;
+    state.invalidationSnapshot = null;
+    multiplePaths = false;
+    startedAt = Date.now();
+    state.builds++;
+    buildTimer = setTimeout(() => degrade("build_timeout"), buildTimeout);
+    buildTimer.unref?.();
+    watchdog?.postMessage(buildTimeout);
     state.activeBuildGeneration = state.invalidationGeneration;
     state.ready = false;
     state.building = true;
     state.buildIncremental = incremental;
   };
   state.shouldUseIncrementalBuild = () => {
-    if (!state.hasCompletedBuild || !state.invalidationPath || state.invalidationPath === ".") return false;
+    if (multiplePaths || !state.hasCompletedBuild || !state.invalidationPath || state.invalidationPath === ".") return false;
     const metadataPath = normalizeMetadataPath(state.invalidationPath);
     const snapshot = state.invalidationSnapshot;
     if (!state.entries.has(metadataPath) || snapshot?.path !== metadataPath) return false;
@@ -149,8 +190,12 @@ function createBuildState(input) {
   };
   state.wasIncrementalBuild = () => state.buildIncremental;
   state.update = (results, { incremental = false } = {}) => {
+    clearTimeout(buildTimer);
+    watchdog?.postMessage(0);
+    active = false;
+    if (startedAt) state.buildDuration = Date.now() - startedAt;
     const entries = incremental && state.hasCompletedBuild
-      ? new Map(state.entries)
+      ? state.entries
       : new Map();
     const updatedPaths = new Set();
     for (const result of Array.isArray(results) ? results : []) {
@@ -176,9 +221,9 @@ function createBuildState(input) {
         url,
       });
     }
-    if (incremental && state.invalidationPath && state.invalidationPath !== ".") {
-      const invalidatedPath = path.resolve(state.inputRoot, state.invalidationPath);
-      const invalidatedMetadataPath = normalizeMetadataPath(state.invalidationPath);
+    if (incremental && activePath && activePath !== ".") {
+      const invalidatedPath = path.resolve(state.inputRoot, activePath);
+      const invalidatedMetadataPath = normalizeMetadataPath(activePath);
       if (!fs.existsSync(invalidatedPath) || (entries.has(invalidatedMetadataPath) && !updatedPaths.has(invalidatedMetadataPath))) {
         entries.delete(invalidatedMetadataPath);
       }
@@ -189,29 +234,41 @@ function createBuildState(input) {
     state.lastBuildCompletedAt = Date.now();
     state.hasCompletedBuild = true;
     if (state.ready) {
+      clearTimeout(deadline);
+      deadline = undefined;
+      retry = 0;
+      state.degraded = "";
       state.invalidationAt = 0;
       state.invalidationPath = "";
       state.invalidationSnapshot = null;
       clearRecoveryTimer();
+    } else if (!state.degraded) {
+      scheduleRecovery();
     }
   };
   state.invalidate = (articlePath = "") => {
     state.invalidationGeneration += 1;
     state.ready = false;
     state.building = true;
-    state.invalidationAt = Date.now();
+    if (!deadline && !state.degraded) {
+      state.invalidationAt = Date.now();
+      deadline = setTimeout(() => degrade("watch_stalled"), stallTimeout);
+      deadline.unref?.();
+    }
+    const previousPath = state.invalidationPath;
     const absoluteArticlePath = path.resolve(state.inputRoot, articlePath);
     const relativeArticlePath = path.relative(state.inputRoot, absoluteArticlePath);
-    state.invalidationPath = articlePath && relativeArticlePath && !relativeArticlePath.startsWith(".." + path.sep) && !path.isAbsolute(relativeArticlePath)
+    state.invalidationPath = articlePath && relativeArticlePath && relativeArticlePath !== ".." && !relativeArticlePath.startsWith(".." + path.sep) && !path.isAbsolute(relativeArticlePath)
       ? normalizeMetadataPath(relativeArticlePath)
       : ".";
-    state.invalidationSnapshot = state.invalidationPath === "."
+    if (previousPath && previousPath !== state.invalidationPath) multiplePaths = true;
+    // Compare with the first pre-write snapshot, even across repeated edits.
+    state.invalidationSnapshot ??= state.invalidationPath === "."
       ? null
       : {
         path: state.invalidationPath,
         frontMatter: readFrontMatter(path.resolve(state.inputRoot, state.invalidationPath)),
       };
-    clearRecoveryTimer();
     scheduleRecovery();
     return state.invalidationGeneration;
   };
@@ -220,6 +277,11 @@ function createBuildState(input) {
     active_build_generation: state.activeBuildGeneration,
     last_build_completed_at: state.lastBuildCompletedAt,
     invalidation_at: state.invalidationAt,
+    degraded_reason: state.degraded,
+    recovery_attempts: retry,
+    build_count: state.builds,
+    build_ms: state.buildDuration,
+    incremental: state.buildIncremental,
   });
   state.get = (articlePath) => {
     const absoluteArticlePath = path.resolve(state.inputRoot, articlePath);
@@ -229,7 +291,12 @@ function createBuildState(input) {
     }
     return state.entries.get(normalizeMetadataPath(relativeArticlePath)) || null;
   };
-  state.stopRecovery = clearRecoveryTimer;
+  state.stopRecovery = () => {
+    clearRecoveryTimer();
+    clearTimeout(buildTimer);
+    clearTimeout(deadline);
+    watchdog?.postMessage(0);
+  };
   return state;
 }
 
@@ -326,11 +393,52 @@ function findOutputFile(outputRoot, pathname) {
   return { error: 404 };
 }
 
-function injectReloadScript(body) {
+// Keep only a possible partial closing tag between chunks.
+async function* injectReloadScript(source) {
   const tag = `<script src="${RELOAD_SCRIPT_PATH}"></script>`;
-  if (body.includes("</head>")) return body.replace("</head>", `${tag}</head>`);
-  if (body.includes("</body>")) return body.replace("</body>", `${tag}</body>`);
-  return `${body}${tag}`;
+  let tail = "";
+  let injected = false;
+  for await (const chunk of source) {
+    if (injected) {
+      yield chunk;
+      continue;
+    }
+    const body = tail + chunk;
+    const index = body.search(/<\/(head|body)>/);
+    if (index >= 0) {
+      yield body.slice(0, index) + tag + body.slice(index);
+      injected = true;
+    } else {
+      yield body.slice(0, -6);
+      tail = body.slice(-6);
+    }
+  }
+  if (!injected) yield tail + tag;
+}
+
+async function serveOutput(request, response, filePath) {
+  let file;
+  try {
+    file = await fs.promises.open(filePath, "r");
+    const info = await file.stat();
+    if (!info.isFile()) throw new Error("Missing output");
+    const type = contentType(filePath);
+    const html = type.startsWith("text/html");
+    if (response.destroyed) return;
+    response.setHeader("Cache-Control", "no-store");
+    response.setHeader("Content-Type", type);
+    if (!html) response.setHeader("Content-Length", info.size);
+    if (request.method === "HEAD") return response.end();
+    const source = file.createReadStream(html ? { encoding: "utf8" } : {});
+    file = undefined; // pipeline owns the descriptor, including on disconnect.
+    if (html) pipeline(source, injectReloadScript, response, () => {});
+    else pipeline(source, response, () => {});
+  } catch (_) {
+    if (!response.headersSent) response.writeHead(404);
+    response.end();
+  } finally {
+    await file?.close().catch(() => {});
+  }
 }
 
 function websocketFrame(message) {
@@ -364,7 +472,8 @@ function createLoopbackServer(outputRoot, buildState = { ready: true, building: 
     const requestURL = new URL(request.url || "/", "http://127.0.0.1/");
     if (requestURL.pathname === READY_PATH || requestURL.pathname === LEGACY_READY_PATH) {
       sendJSON(response, buildState.ready ? 200 : 503, {
-        status: buildState.ready ? "ready" : "building",
+        status: buildState.ready ? "ready" : buildState.degraded ? "degraded" : "building",
+        ...buildState.diagnostics?.(),
         building: buildState.building,
       });
       return;
@@ -391,7 +500,7 @@ function createLoopbackServer(outputRoot, buildState = { ready: true, building: 
           });
           return;
         }
-        sendJSON(response, 503, { status: "building", ...buildState.diagnostics?.() });
+        sendJSON(response, 503, { status: buildState.degraded ? "degraded" : "building", ...buildState.diagnostics?.() });
         return;
       }
       if (!metadata) {
@@ -421,19 +530,10 @@ function createLoopbackServer(outputRoot, buildState = { ready: true, building: 
       return;
     }
 
-    let body = fs.readFileSync(match.filePath);
-    const type = contentType(match.filePath);
-    if (type.startsWith("text/html")) {
-      body = Buffer.from(injectReloadScript(body.toString("utf8")));
-    }
-    response.writeHead(200, {
-      "Cache-Control": "no-store",
-      "Content-Length": body.length,
-      "Content-Type": type,
-    });
-    if (request.method !== "HEAD") response.end(body);
-    else response.end();
+    void serveOutput(request, response, match.filePath);
   });
+  server.maxConnections = 96;
+  server.setTimeout(30000);
 
   server.on("upgrade", (request, socket) => {
     const requestURL = new URL(request.url || "/", "http://127.0.0.1/");
@@ -443,7 +543,12 @@ function createLoopbackServer(outputRoot, buildState = { ready: true, building: 
       return;
     }
     const accept = crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+    if (clients.size >= 32) return socket.destroy();
     clients.add(socket);
+    socket.setTimeout(0);
+    // The reload channel is one-way. Consume close frames and reject input.
+    socket.once("data", () => socket.destroy());
+    socket.once("end", () => socket.destroy());
     socket.write([
       "HTTP/1.1 101 Switching Protocols",
       "Upgrade: websocket",
@@ -458,10 +563,11 @@ function createLoopbackServer(outputRoot, buildState = { ready: true, building: 
   server.broadcast = (message) => {
     const frame = websocketFrame(message);
     for (const client of clients) {
-      if (!client.destroyed) client.write(frame);
+      if (!client.destroyed && !client.write(frame)) client.destroy();
     }
   };
 
+  server.clientCount = () => clients.size;
   server.closeAll = () => {
     for (const client of clients) client.destroy();
     clients.clear();
@@ -495,11 +601,26 @@ async function closeServer(server) {
 async function main(argv = process.argv.slice(2)) {
   const options = parseArguments(argv);
   const Eleventy = getEleventyClass();
-  const buildState = options.json ? null : createBuildState(options.input);
+  // A synchronous plugin can block the main thread, including its timers.
+  const watchdog = options.json ? null : new (require("node:worker_threads").Worker)(
+    path.join(__dirname, "eleventy-build-watchdog.cjs")
+  );
+  watchdog?.unref();
+  const buildState = options.json ? null : createBuildState(options.input, { watchdog });
   const server = options.json ? null : createLoopbackServer(options.output, buildState);
   const watchRuntime = { eleventy: null };
   let stopping = false;
   const notify = () => server?.broadcast({ type: "eleventy.reload", ...buildState?.diagnostics?.() });
+  server?.on("listening", () => {
+    const timer = setInterval(() => {
+      console.error(JSON.stringify({
+        event: "preview_sample", pid: process.pid, clients: server.clientCount(),
+        ...buildState.diagnostics(), ...process.memoryUsage(),
+      }));
+    }, 60000);
+    timer.unref();
+    server.once("close", () => clearInterval(timer));
+  });
   if (server) await listen(server, options.port, options.host);
   const eleventy = new Eleventy(options.input, options.output, {
     source: "script",

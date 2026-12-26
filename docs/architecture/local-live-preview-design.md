@@ -299,3 +299,11 @@ Stop時はgenerator process groupの停止と`cmd.Wait()`完了後にworkspace�
 - internal generator serverはloopback bindのみ
 - TLS/DNS credentialをCMSへ要求しない
 - Local Live Previewはrepository内generator codeを実行するため、Markdown本文プレビューより広いtrust boundaryである
+
+### Eleventyの負荷制御と診断
+
+未完了の変更は最初のinvalidateからまとめて扱う。750ms後に監視イベントを再通知し、以降は1秒、2秒と待ち時間を倍増する。既定3回（HOMECMS_WATCH_ATTEMPTS、1〜10）を使い切っても開始しなければwatch_missing、連続編集で全体の期限（HOMECMS_WATCH_STALL_MS、既定300000ms、最大7200000ms）を超えればwatch_stalledとなる。いずれも再通知を止め、ready endpointは503 degradedを返す。既知URLはstaleで維持し、最新世代の成功時に解除する。複数pathや最初の変更前からFront Matterが変化した場合はfull buildに戻す。
+
+eleventy.beforeからafterまで再通知を止める。HOMECMS_BUILD_TIMEOUT_MS（既定120000ms、最大3600000ms）でbuild_timeoutとし、さらに5秒応答がなければ独立したWorkerからNodeを終了する。初期化中のGo側の起動期限は別に適用される。これらの環境変数はwrapperプロセスに設定する。例外でafterが来ない場合と停止したbuildはタイムアウトだけでは区別できない。
+
+HTTPは同時96接続までとし、HEADは本文を読まない。HTMLのreloadタグ挿入を含めストリームで転送する。reload用WebSocketは32接続までとし、書き込みが詰まれば切断する。切断した画面は手動reloadで再接続できる。60秒ごとにstderrへpreview_sampleとしてbuild回数・時間・世代・再通知回数・接続数・Nodeメモリを出す。Go側のプロセス出力保持は有限であり、長期保存は保証しない。

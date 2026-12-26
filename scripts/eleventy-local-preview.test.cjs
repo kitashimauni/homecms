@@ -496,6 +496,10 @@ test("only allows incremental builds for body-only changes to known articles", (
     assert.equal(state.shouldUseIncrementalBuild(), false);
 
     state.invalidate("posts/one.md");
+    assert.equal(state.shouldUseIncrementalBuild(), false);
+    state.begin();
+    state.update([{ inputPath: article, url: "/posts/one/" }]);
+    state.invalidate("posts/one.md");
     fs.writeFileSync(article, "---\ntitle: Changed\n---\n\n# body changed\n");
     assert.equal(state.shouldUseIncrementalBuild(), true);
 
@@ -660,5 +664,89 @@ test("starts real Eleventy serve and broadcasts LiveReload", { skip: !hasRealEle
       await waitForExit(child);
     }
     removeEleventyFixture(fixture);
+  }
+});
+
+test("continuous invalidation cannot replenish retries or extend the stall deadline", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const touch = t.mock.method(fs, "utimesSync", () => {});
+  const state = createBuildState(".", { attempts: 2 });
+  state.invalidate("a.md");
+  t.mock.timers.tick(750);
+  state.invalidate("b.md");
+  t.mock.timers.tick(1000);
+  state.invalidate("c.md");
+  t.mock.timers.tick(2000);
+  assert.equal(state.degraded, "watch_missing");
+  state.invalidate("d.md");
+  t.mock.timers.tick(60000);
+  assert.equal(touch.mock.callCount(), 2);
+  state.begin();
+  state.update([]);
+  assert.equal(state.degraded, "");
+  assert.equal(state.ready, true);
+  state.stopRecovery();
+});
+
+test("running build suppresses touches and a hung build is diagnosed separately", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const touch = t.mock.method(fs, "utimesSync", () => {});
+  const state = createBuildState(".", { buildTimeout: 5000 });
+  state.begin();
+  state.invalidate("a.md");
+  t.mock.timers.tick(4000);
+  assert.equal(state.degraded, "");
+  assert.equal(touch.mock.callCount(), 0);
+  t.mock.timers.tick(1000);
+  assert.equal(state.degraded, "build_timeout");
+  state.stopRecovery();
+});
+
+test("multiple pending paths force full rebuild and stale build preserves newer path", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const state = createBuildState(__dirname, { stallTimeout: 1000 });
+  const first = { inputPath: __filename, url: "/one/" };
+  const second = { inputPath: require.resolve("./eleventy-local-preview.cjs"), url: "/two/" };
+  state.update([first, second]);
+  const entries = state.entries;
+  state.invalidate(path.basename(first.inputPath));
+  state.begin({ incremental: true });
+  t.mock.timers.tick(600);
+  state.invalidate(path.basename(second.inputPath));
+  state.update([first], { incremental: true });
+  assert.equal(state.entries, entries);
+  assert.equal(state.get(second.inputPath).url, "/two/");
+  assert.equal(state.shouldUseIncrementalBuild(), false);
+  t.mock.timers.tick(400);
+  assert.equal(state.degraded, "watch_stalled");
+  state.stopRecovery();
+});
+
+test("streams assets and split HTML tags, HEAD skips body, slow socket is evicted", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "homecms-stream-"));
+  const server = createLoopbackServer(root);
+  try {
+    fs.writeFileSync(path.join(root, "a.png"), Buffer.alloc(1024 * 1024, 1));
+    const prefix = "a".repeat(65534);
+    fs.writeFileSync(path.join(root, "index.html"), prefix + "</head>");
+    await listen(server, 0, "127.0.0.1");
+    const url = "http://127.0.0.1:" + server.address().port;
+    const head = await fetch(url + "/a.png", { method: "HEAD" });
+    assert.equal(head.headers.get("content-length"), "1048576");
+    assert.equal((await head.arrayBuffer()).byteLength, 0);
+    assert.equal((await (await fetch(url + "/a.png")).arrayBuffer()).byteLength, 1048576);
+    assert.equal(await (await fetch(url)).text(), prefix + '<script src="/__homecms_reload.js"></script></head>');
+    const socket = new (require("node:events").EventEmitter)();
+    socket.setTimeout = () => {};
+    socket.write = () => false;
+    socket.destroy = () => socket.emit("close");
+    server.emit("upgrade", { url: "/__homecms_live_reload", headers: { "sec-websocket-key": "abc" } }, socket);
+    assert.equal(server.clientCount(), 1);
+    server.broadcast({ type: "eleventy.reload" });
+    assert.equal(server.clientCount(), 0);
+  } finally {
+    server.closeAll();
+    server.close();
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
