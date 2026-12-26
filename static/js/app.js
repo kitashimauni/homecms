@@ -831,6 +831,16 @@ function renderLocalPreviewState(state) {
     else if (status === 'starting') message = `Preview server${generatorLabel}を起動しています…`;
     else if (status === 'failed') message = state?.process_error || `Local Live Preview${generatorLabel}の起動に失敗しました。`;
     else if (state?.workspace_active) message = '未保存内容は同期済みです。Previewを開くとgeneratorを起動します。';
+    if (state?.breaker?.blocked) {
+        statusEl.textContent = '復旧待ち';
+        message = state.breaker.reason
+            ? `負荷上限で停止しました（${state.breaker.reason}）。未保存の編集を退避し、原因を確認後、Stopで制限を解除してください。`
+            : `連続失敗 ${state.breaker.failures} 回。再試行可能時刻 ${new Date(state.breaker.retry_at).toLocaleTimeString('ja-JP')}`;
+    }
+    if (state?.usage?.pid) {
+        const { pid, cpu_percent, rss_bytes, processes, sampled_at } = state.usage;
+        message += ` 最終計測 ${new Date(sampled_at).toLocaleTimeString('ja-JP')} · PID ${pid} · ${processes}プロセス · CPU ${Math.round(cpu_percent)}% · RSS ${Math.round(rss_bytes / 1048576)} MiB`;
+    }
     messageEl.textContent = message;
 
     if (policyEl) {
@@ -854,7 +864,7 @@ function renderLocalPreviewState(state) {
 
     if (stopBtn) {
         const processRunning = state?.process_state && state.process_state !== 'stopped';
-        stopBtn.classList.toggle('hidden', !processRunning);
+        stopBtn.classList.toggle('hidden', !processRunning && !state?.breaker?.blocked);
     }
 
     const hasCurrentPath = Boolean(Editor.getCurrentPath());

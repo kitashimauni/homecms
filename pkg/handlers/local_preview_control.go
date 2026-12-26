@@ -50,7 +50,10 @@ func GetLocalPreviewStatus(c *gin.Context) {
 		"workspace_active":           active,
 		"workspace_rebuild_required": workspaceManager.RebuildRequired(runtime.ID),
 	}
-	persistent := services.DefaultLocalPreviewManager().PersistentStatus(runtime.ID, runtime.LocalPreview)
+	manager := services.DefaultLocalPreviewManager()
+	response["breaker"] = manager.PreviewBreakerStatus(runtime.ID)
+	response["usage"] = manager.PreviewResourceStatus(runtime.ID)
+	persistent := manager.PersistentStatus(runtime.ID, runtime.LocalPreview)
 	response["always_on"] = persistent.AlwaysOn
 	response["supervisor_state"] = persistent.SupervisorState
 	if persistent.RefreshTimezone != "" {
@@ -82,7 +85,7 @@ func StopLocalPreview(c *gin.Context) {
 	}
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), services.DefaultLocalPreviewStopTimeout)
-	resetErr := services.DefaultLocalPreviewManager().ResetRuntime(ctx, runtime.ID, workspaceManager)
+	resetErr := services.DefaultLocalPreviewManager().StopAndReset(ctx, runtime.ID, workspaceManager)
 	cancel()
 	if resetErr != nil {
 		slog.Error("Failed to reset Local Live Preview", "site", runtime.ID, "error", resetErr)
