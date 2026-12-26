@@ -1,6 +1,8 @@
 package services
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"testing"
@@ -27,7 +29,7 @@ func TestPreviewPressure(t *testing.T) {
 	}
 	check := func(after time.Duration, want string) {
 		t.Helper()
-		if site, reason := pressure.exceeded(now.Add(after), usage, limits); site != want {
+		if site, reason := pressure.exceeded(now.Add(after), usage, limits, nil); site != want {
 			t.Fatalf("after %s: stopped %q (%s), want %q", after, site, reason, want)
 		}
 	}
@@ -74,5 +76,64 @@ func TestPreviewMonitorTripsOnlyOwnedGroup(t *testing.T) {
 	}
 	if u := m.PreviewResourceStatus("test"); u.Processes < 3 || u.RSSBytes < 1<<20 {
 		t.Fatalf("missing descendants: %+v", u)
+	}
+}
+
+func TestPreviewPressureAfterFailedGroupStop(t *testing.T) {
+	m := NewLocalPreviewManager(nil)
+	if _, err := m.lifecycle.Reserve("a", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.lifecycle.Transition("a", LocalPreviewStarting, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.lifecycle.Transition("a", LocalPreviewReady, nil); err != nil {
+		t.Fatal(err)
+	}
+	proc := &managedLocalPreviewProcess{done: make(chan struct{}), cleanupDone: make(chan struct{})}
+	m.setProcess("a", proc)
+	defer close(proc.cleanupDone)
+	failed := errors.New("injected termination failure")
+	m.processTerminator = func(context.Context, string, *managedLocalPreviewProcess) error {
+		return failed
+	}
+	m.mu.Lock()
+	m.blockPreviewLocked("a", "preview RSS limit")
+	m.mu.Unlock()
+	if err := m.Stop(context.Background(), "a"); !errors.Is(err, failed) || m.process("a") != proc {
+		t.Fatalf("expected retained group after failed termination, got %v", err)
+	}
+
+	// Deterministic samples avoid allocating GiBs or burning multiple cores.
+	usage := map[string]PreviewUsage{
+		"a": {PID: 1, RSSBytes: 2200 << 20, CPUPercent: 280},
+		"b": {PID: 2, RSSBytes: 2100 << 20, CPUPercent: 260},
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, tc := range []struct {
+		limits previewBudget
+		want   string
+	}{
+		{previewBudget{rss: 2048 << 20, totalRSS: 2560 << 20}, "preview RSS limit"},
+		{previewBudget{totalRSS: 4096 << 20}, "aggregate preview RSS limit"},
+		{previewBudget{cpu: 250, totalCPU: 500}, "sustained preview CPU limit"},
+		{previewBudget{totalCPU: 500}, "sustained aggregate preview CPU limit"},
+	} {
+		var pressure previewPressure
+		now := time.Now()
+		pressure.exceeded(now, usage, tc.limits, m.breakers)
+		site, reason := pressure.exceeded(now.Add(30*time.Second), usage, tc.limits, m.breakers)
+		if site != "b" || reason != tc.want {
+			t.Errorf("got (%q, %q), want b for %q", site, reason, tc.want)
+		}
+	}
+	m.blockPreviewLocked("b", "preview RSS limit")
+	var pressure previewPressure
+	limits := previewBudget{totalRSS: 4096 << 20, totalCPU: 500}
+	now := time.Now()
+	pressure.exceeded(now, usage, limits, m.breakers)
+	if site, reason := pressure.exceeded(now.Add(30*time.Second), usage, limits, m.breakers); site != "" || reason != "" {
+		t.Fatalf("no eligible groups, got (%q, %q)", site, reason)
 	}
 }

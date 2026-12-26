@@ -143,7 +143,7 @@ type previewPressure struct {
 }
 
 // Select one group at a time, reassessing aggregate pressure after each stop.
-func (p *previewPressure) exceeded(now time.Time, usage map[string]PreviewUsage, limits previewBudget) (string, string) {
+func (p *previewPressure) exceeded(now time.Time, usage map[string]PreviewUsage, limits previewBudget, breakers map[string]previewBreaker) (string, string) {
 	var totalRSS uint64
 	var totalCPU float64
 	var largest, busiest, hot string
@@ -151,6 +151,11 @@ func (p *previewPressure) exceeded(now time.Time, usage map[string]PreviewUsage,
 	for site, u := range usage {
 		totalRSS += u.RSSBytes
 		totalCPU += u.CPUPercent
+		// A group awaiting termination still consumes resources. Its stop-only
+		// worker owns retries, so it must not mask another eligible group.
+		if breakers[site].reason != "" {
+			continue
+		}
 		if u.RSSBytes > usage[largest].RSSBytes {
 			largest = site
 		}
@@ -164,16 +169,17 @@ func (p *previewPressure) exceeded(now time.Time, usage map[string]PreviewUsage,
 		next[u.PID] = since
 	}
 	p.highSince = next
+	totalHot := sustainedPreviewCPU(&p.totalHigh, now, totalCPU, limits.totalCPU)
 	if limits.rss > 0 && usage[largest].RSSBytes >= limits.rss {
 		return largest, "preview RSS limit"
-	}
-	if limits.totalRSS > 0 && totalRSS >= limits.totalRSS {
-		return largest, "aggregate preview RSS limit"
 	}
 	if hot != "" {
 		return hot, "sustained preview CPU limit"
 	}
-	if sustainedPreviewCPU(&p.totalHigh, now, totalCPU, limits.totalCPU) {
+	if largest != "" && limits.totalRSS > 0 && totalRSS >= limits.totalRSS {
+		return largest, "aggregate preview RSS limit"
+	}
+	if busiest != "" && totalHot {
 		return busiest, "sustained aggregate preview CPU limit"
 	}
 	return "", ""
@@ -236,11 +242,7 @@ func (m *LocalPreviewManager) monitorPreviewGroups() {
 			}
 			m.resourceMonitor.latest[site] = u
 		}
-		site, reason := pressure.exceeded(now, usage, limits)
-		if site != "" && m.breakers[site].reason != "" {
-			// Stop-only worker owns retries, independently of sampling.
-			site = ""
-		}
+		site, reason := pressure.exceeded(now, usage, limits, m.breakers)
 		if site != "" {
 			// Startup may still own the site lock. Record the trip before
 			// signalling, and leave reaping and teardown to the Wait path.
