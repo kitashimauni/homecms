@@ -450,6 +450,9 @@ func (m *LocalPreviewManager) ensureReadyRuntimeContext(ctx context.Context, run
 		return LocalPreviewProcessSlot{}, errLocalPreviewShuttingDown
 	}
 
+	if err := m.previewBlocked(runtime.ID); err != nil {
+		return LocalPreviewProcessSlot{}, err
+	}
 	m.setManualStop(runtime.ID, false)
 	if slot, ok := m.lifecycle.Get(runtime.ID); ok {
 		process := m.process(runtime.ID)
@@ -544,6 +547,10 @@ func (m *LocalPreviewManager) ensureReadyRuntimeContext(ctx context.Context, run
 				return LocalPreviewProcessSlot{}, stopErr
 			}
 			continue
+		}
+		if err := m.previewBlocked(runtime.ID); err != nil {
+			m.cleanupFailedSlotLocked(runtime.ID, process, err)
+			return LocalPreviewProcessSlot{}, err
 		}
 		process.readySince = time.Now()
 		m.mu.Lock()
@@ -770,17 +777,8 @@ func (m *LocalPreviewManager) handleProcessExit(siteID string, process *managedL
 }
 
 func (m *LocalPreviewManager) Stop(ctx context.Context, siteID string) error {
-	lock := m.siteLock(siteID)
-	lock.Lock()
-	defer lock.Unlock()
-	m.setManualStop(siteID, true)
-	if err := m.stopLocked(ctx, siteID); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	delete(m.breakers, siteID)
-	m.mu.Unlock()
-	return nil
+	// Automatic shadow switching uses this path too.
+	return m.stop(ctx, siteID, true)
 }
 
 func (m *LocalPreviewManager) stop(ctx context.Context, siteID string, suppressRestart bool) error {
@@ -900,18 +898,18 @@ func (m *LocalPreviewManager) resetRuntime(ctx context.Context, siteID string, w
 		return fmt.Errorf("local preview reset for site %q was not claimed", siteID)
 	}
 
-	if manual {
-		err = m.Stop(ctx, siteID)
-	} else {
-		err = m.stop(ctx, siteID, true)
-	}
-	if err != nil {
+	if err := m.Stop(ctx, siteID); err != nil {
 		workspaceManager.CancelCleanup(&cleanup)
 		return fmt.Errorf("stop local preview for site %q: %w", siteID, err)
 	}
 	if _, err := workspaceManager.FinishCleanup(&cleanup); err != nil {
 		workspaceManager.CancelCleanup(&cleanup)
 		return fmt.Errorf("detach local preview workspace for site %q: %w", siteID, err)
+	}
+	if manual {
+		m.mu.Lock()
+		delete(m.breakers, siteID)
+		m.mu.Unlock()
 	}
 	workspaceManager.ClearRebuildRequired(siteID)
 	return nil

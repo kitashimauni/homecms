@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -199,7 +200,7 @@ func (m *LocalPreviewManager) monitorPreviewGroups() {
 		owners := make(map[string]*managedLocalPreviewProcess)
 		m.mu.Lock()
 		for site, proc := range m.processes {
-			if proc != nil && !proc.exited() && proc.cmd != nil && proc.cmd.Process != nil {
+			if proc != nil && proc.cmd != nil && proc.cmd.Process != nil {
 				groups[proc.cmd.Process.Pid] = site
 				owners[site] = proc
 			}
@@ -229,13 +230,17 @@ func (m *LocalPreviewManager) monitorPreviewGroups() {
 			m.resourceMonitor.latest = make(map[string]PreviewUsage)
 		}
 		for site, u := range usage {
-			if m.processes[site] != owners[site] || owners[site].exited() {
+			if m.processes[site] != owners[site] || previewGroupReused(owners[site]) {
 				delete(usage, site)
 				continue
 			}
 			m.resourceMonitor.latest[site] = u
 		}
 		site, reason := pressure.exceeded(now, usage, limits)
+		if site != "" && m.breakers[site].reason != "" {
+			// Stop-only worker owns retries, independently of sampling.
+			site = ""
+		}
 		if site != "" {
 			// Startup may still own the site lock. Record the trip before
 			// signalling, and leave reaping and teardown to the Wait path.
@@ -248,4 +253,15 @@ func (m *LocalPreviewManager) monitorPreviewGroups() {
 			slog.Error("Preview budget exceeded", "site", site, "reason", reason, "usage", usage[site], "signal_error", err)
 		}
 	}
+}
+
+// Linux reserves a PGID as long as any member survives. Once Wait has
+// reaped the original leader, a live PID with that number means reuse.
+// Never target the replacement, even if the old slot is still mapped.
+func previewGroupReused(p *managedLocalPreviewProcess) bool {
+	if !p.exited() || p.cmd == nil || p.cmd.Process == nil {
+		return false
+	}
+	err := syscall.Kill(p.cmd.Process.Pid, 0)
+	return err == nil || err == syscall.EPERM
 }

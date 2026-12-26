@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -240,11 +241,14 @@ func readFile(t *testing.T, filename string) string {
 }
 
 func TestUnexpectedWrapperExitRetainsDescendantsUntilReaped(t *testing.T) {
-	t.Run("automatic", func(t *testing.T) { testUnexpectedWrapperExit(t, false) })
-	t.Run("failed stop", func(t *testing.T) { testUnexpectedWrapperExit(t, true) })
+	if runtime.GOOS == "linux" {
+		t.Run("resource trip", func(t *testing.T) { testUnexpectedWrapperExit(t, true, true) })
+	}
+	t.Run("automatic", func(t *testing.T) { testUnexpectedWrapperExit(t, false, false) })
+	t.Run("failed stop", func(t *testing.T) { testUnexpectedWrapperExit(t, true, false) })
 }
 
-func testUnexpectedWrapperExit(t *testing.T, failFirst bool) {
+func testUnexpectedWrapperExit(t *testing.T, failFirst, trip bool) {
 	manager, site := newTestLocalPreviewManager(t)
 	defer shutdownTestLocalPreviewManager(t, manager)
 	dir := t.TempDir()
@@ -292,7 +296,22 @@ func testUnexpectedWrapperExit(t *testing.T, failFirst bool) {
 			t.Fatal("cleanup ran with a live child")
 		default:
 		}
-		if err := manager.Stop(context.Background(), site.ID); err != nil {
+		if trip {
+			// The wrapper is gone and the first termination failed. Wait
+			// for a new sample that can only come from its child.
+			afterExit := time.Now()
+			waitForSupervisor(t, func() bool {
+				u := manager.PreviewResourceStatus(site.ID)
+				return u.SampledAt.After(afterExit) && u.Processes > 0
+			})
+			manager.mu.Lock()
+			manager.blockPreviewLocked(site.ID, "memory")
+			manager.mu.Unlock()
+			waitForSupervisor(t, func() bool { return manager.process(site.ID) == nil })
+			if _, err := manager.EnsureReady(site); err == nil {
+				t.Fatal("stop-only retry cleared the resource breaker")
+			}
+		} else if err := manager.Stop(context.Background(), site.ID); err != nil {
 			t.Fatal(err)
 		}
 	} else {

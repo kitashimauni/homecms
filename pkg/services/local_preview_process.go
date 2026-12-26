@@ -24,7 +24,7 @@ func terminateManagedLocalPreviewProcess(ctx context.Context, siteID string, pro
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if process.exited() && !localPreviewProcessTreeAlive(process.cmd, process.tree) {
+	if process.exited() && (previewGroupReused(process) || !localPreviewProcessTreeAlive(process.cmd, process.tree)) {
 		cancelProcessContext(process)
 		return nil
 	}
@@ -55,6 +55,10 @@ func terminateManagedLocalPreviewProcess(ctx context.Context, siteID string, pro
 		return nil
 	}
 
+	if previewGroupReused(process) {
+		cancelProcessContext(process)
+		return nil
+	}
 	forceErr := signalLocalPreviewProcess(process.cmd, process.tree, true)
 	if forceErr != nil && !process.exited() {
 		slog.Warn("Failed to send forced Local Live Preview stop signal",
@@ -86,21 +90,21 @@ func waitForLocalPreviewProcessTree(ctx context.Context, process *managedLocalPr
 		ctx = context.Background()
 	}
 	if timeout <= 0 {
-		return process.exited() && !localPreviewProcessTreeAlive(process.cmd, process.tree)
+		return process.exited() && (previewGroupReused(process) || !localPreviewProcessTreeAlive(process.cmd, process.tree))
 	}
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	for {
-		if process.exited() && !localPreviewProcessTreeAlive(process.cmd, process.tree) {
+		if process.exited() && (previewGroupReused(process) || !localPreviewProcessTreeAlive(process.cmd, process.tree)) {
 			return true
 		}
 		select {
 		case <-ctx.Done():
 			return false
 		case <-deadline.C:
-			return process.exited() && !localPreviewProcessTreeAlive(process.cmd, process.tree)
+			return process.exited() && (previewGroupReused(process) || !localPreviewProcessTreeAlive(process.cmd, process.tree))
 		case <-ticker.C:
 		}
 	}

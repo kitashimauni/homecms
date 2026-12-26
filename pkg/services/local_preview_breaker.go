@@ -1,7 +1,9 @@
 package services
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
 	"math/rand"
 	"time"
 )
@@ -12,7 +14,7 @@ const (
 	previewCooldown     = 5 * time.Minute
 )
 
-// Access under manager.mu. Only explicit Stop clears a resource trip.
+// Access under manager.mu. Only explicit StopAndReset clears a resource trip.
 // A repeated startup failure gets one probe after each cooldown.
 type previewBreaker struct {
 	failures int
@@ -42,8 +44,14 @@ func (b *previewBreaker) fail(now, readySince time.Time) {
 
 func (m *LocalPreviewManager) blockPreviewLocked(siteID, reason string) {
 	b := m.breakers[siteID]
+	if b.reason != "" {
+		return
+	}
 	b.reason = reason
 	m.breakers[siteID] = b
+	if proc := m.processes[siteID]; proc != nil {
+		go m.reapBlockedPreview(siteID, proc)
+	}
 }
 
 func (m *LocalPreviewManager) recordPreviewFailure(siteID string, readySince time.Time) {
@@ -93,5 +101,32 @@ func (m *LocalPreviewManager) PreviewBreakerStatus(siteID string) PreviewBreaker
 		RetryAt:  b.retryAt,
 		Reason:   b.reason,
 		Blocked:  b.reason != "" || time.Now().Before(b.retryAt),
+	}
+}
+
+// One worker per resource trip, including non-persistent sites. Wait may have
+// reaped the wrapper, failed to kill its children, or not fired at all when
+// signalling failed. Retry only termination, never RestartRuntime.
+func (m *LocalPreviewManager) reapBlockedPreview(siteID string, owner *managedLocalPreviewProcess) {
+	for delay := persistentPreviewInitialBackoff; ; delay = nextPreviewBackoff(delay) {
+		select {
+		case <-owner.cleanupDone:
+			return
+		case <-time.After(delay):
+		}
+		lock := m.siteLock(siteID)
+		lock.Lock()
+		if m.isShuttingDown() || m.process(siteID) != owner || m.PreviewBreakerStatus(siteID).Reason == "" {
+			lock.Unlock()
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), DefaultLocalPreviewStopTimeout)
+		err := m.stopLocked(ctx, siteID)
+		cancel()
+		lock.Unlock()
+		if err == nil {
+			return
+		}
+		slog.Warn("Retrying blocked preview tree cleanup", "site", siteID, "error", err)
 	}
 }

@@ -57,6 +57,7 @@ func TestPreviewMonitorTripsOnlyOwnedGroup(t *testing.T) {
 	m := NewLocalPreviewManager(nil)
 	p := &managedLocalPreviewProcess{cmd: cmd, done: make(chan struct{})}
 	m.setProcess("test", p)
+	defer m.setProcess("test", nil)
 	go func() {
 		_ = cmd.Wait()
 		close(p.done)
