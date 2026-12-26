@@ -340,6 +340,20 @@ test("re-notifies a missed watcher event after invalidation", async () => {
   }
 });
 
+test("a missed delete replays the file path within the existing recovery budget", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const state = createBuildState("src", { recoveryMaxAttempts: 1 });
+  t.after(() => state.stopRecovery());
+  const changes = [];
+  state.replayChange = file => changes.push(file);
+  state.invalidate("posts/missing.md");
+  t.mock.timers.tick(750);
+  assert.deepEqual(changes, ["src/posts/missing.md"]);
+  t.mock.timers.tick(1000);
+  assert.equal(state.degradedReason, "watch_recovery_exhausted");
+  assert.equal(changes.length, 1);
+});
+
 test("re-notifies the parent directory when an invalidated article was deleted", async () => {
   const input = fs.mkdtempSync(path.join(os.tmpdir(), "homecms-eleventy-delete-recovery-"));
   const article = path.join(input, "posts", "one.md");
@@ -837,7 +851,13 @@ test("builds a clean overlay fixture without modifying production output", { ski
   }
 });
 
-test("converges added, deleted, multiple and asset changes with real Eleventy", { skip: !hasRealEleventy() }, async () => {
+test("converges added, deleted, multiple and asset changes with real Eleventy", { skip: !hasRealEleventy() }, async (t) => {
+  for (let run = 1; run <= 3; run++) {
+    await t.test(`fresh watcher ${run}`, checkWatchChanges);
+  }
+});
+
+async function checkWatchChanges() {
   const fixture = createEleventyFixture();
   const secondArticle = path.join(fixture.input, "posts", "two.md");
   const thirdArticle = path.join(fixture.input, "posts", "three.md");
@@ -857,8 +877,22 @@ test("converges added, deleted, multiple and asset changes with real Eleventy", 
     await waitForHTTP(port, "/custom/two/");
     await new Promise((resolve) => setTimeout(resolve, 250));
     const reloadSocket = await connectReloadSocket(port);
+    const checkReload = async (phase, generation) => {
+      try {
+        await waitForReload(reloadSocket, phase);
+        const response = await waitForHTTPStatus(port, "/__homecms_ready", 200);
+        const ready = JSON.parse(response.body);
+        assert.equal(ready.active_build_generation, generation, phase);
+        assert.equal(ready.pending_invalidation_count, 0, phase);
+      } catch (error) {
+        const status = await fetch(`http://127.0.0.1:${port}/__homecms_ready`, {
+          signal: AbortSignal.timeout(1000),
+        }).then(r => r.text()).catch(() => "unavailable");
+        throw new Error(`${phase}: ${error.message}; socket=${reloadSocket.readyState}; ready=${status}`, { cause: error });
+      }
+    };
     try {
-      const multiReload = waitForReload(reloadSocket, "multiple articles");
+      const multiReload = checkReload("multiple articles", 2);
       await requestHTTP(port, "/__homecms_invalidate?path=posts%2Ftwo.md", "POST");
       await requestHTTP(port, "/__homecms_invalidate?path=posts%2Fthree.md", "POST");
       fs.writeFileSync(secondArticle, "---\ntitle: Two Updated\npermalink: /custom/two/\n---\n\n# two updated\n");
@@ -871,7 +905,7 @@ test("converges added, deleted, multiple and asset changes with real Eleventy", 
       assert.match(updatedIndex.body, /\/custom\/three\//);
       assert.equal(JSON.parse((await requestHTTP(port, "/__homecms_metadata?path=posts%2Fthree.md")).body).url, "/custom/three/");
 
-      const deleteReload = waitForReload(reloadSocket, "delete");
+      const deleteReload = checkReload("delete", 4);
       await requestHTTP(port, "/__homecms_invalidate?path=posts%2Ftwo.md", "POST");
       fs.rmSync(secondArticle);
       await requestHTTP(port, "/__homecms_invalidate?path=posts%2Ftwo.md", "POST");
@@ -881,14 +915,7 @@ test("converges added, deleted, multiple and asset changes with real Eleventy", 
       assert.doesNotMatch(deletedIndex.body, /\/custom\/two\//);
       assert.match(deletedIndex.body, /\/custom\/three\//);
 
-      // A post-delete invalidation may arrive after the unlink build. No
-      // further file event will occur, so recovery must schedule a rebuild.
-      const recovered = waitForReload(reloadSocket, "late delete invalidation");
-      await requestHTTP(port, "/__homecms_invalidate?path=posts%2Ftwo.md", "POST");
-      await recovered;
-      await waitForHTTPStatus(port, "/__homecms_metadata?path=posts%2Ftwo.md", 404);
-
-      const assetReload = waitForReload(reloadSocket, "asset");
+      const assetReload = checkReload("asset", 5);
       await requestHTTP(port, "/__homecms_invalidate?path=images%2Fsource.txt", "POST");
       fs.writeFileSync(path.join(fixture.input, "images", "source.txt"), "updated asset\n");
       await assetReload;
@@ -911,6 +938,13 @@ test("converges added, deleted, multiple and asset changes with real Eleventy", 
         };
         check();
       });
+
+      // A post-delete invalidation may arrive after the unlink build. No
+      // further file event will occur, so recovery must schedule a rebuild.
+      const recovered = checkReload("late delete invalidation", 6);
+      await requestHTTP(port, "/__homecms_invalidate?path=posts%2Ftwo.md", "POST");
+      await recovered;
+      await waitForHTTPStatus(port, "/__homecms_metadata?path=posts%2Ftwo.md", 404);
     } finally {
       reloadSocket.destroy();
     }
@@ -921,7 +955,7 @@ test("converges added, deleted, multiple and asset changes with real Eleventy", 
     }
     removeEleventyFixture(fixture);
   }
-});
+}
 
 test("starts real Eleventy serve and broadcasts LiveReload", { skip: !hasRealEleventy() }, async () => {
   const fixture = createEleventyFixture();
