@@ -668,7 +668,12 @@ test("retains unaffected metadata entries across incremental builds", () => {
     state.invalidate("posts/one.md");
     state.begin();
     state.update([], { incremental: true });
-    assert.equal(state.get("posts/one.md"), null);
+    assert.equal(state.ready, false);
+    assert.equal(state.get("posts/one.md").url, "/posts/changed/");
+    assert.equal(state.shouldUseIncrementalBuild(), false);
+    state.begin();
+    state.update([first, second]);
+    assert.equal(state.ready, true);
 
     state.invalidate("posts/two.md");
     fs.rmSync(secondArticle);
@@ -696,6 +701,12 @@ test("only allows incremental builds for body-only changes to known articles", (
 
     state.invalidate("posts/one.md");
     fs.writeFileSync(article, "---\ntitle: Changed\n---\n\n# body changed\n");
+    assert.equal(state.shouldUseIncrementalBuild(), false);
+    state.begin();
+    state.invalidate("posts/one.md");
+    fs.appendFileSync(article, "more body");
+    state.update([{ inputPath: article, url: "/changed/" }]);
+    assert.equal(state.ready, false);
     assert.equal(state.shouldUseIncrementalBuild(), true);
 
     state.invalidate("posts/new.md");
@@ -730,7 +741,7 @@ test("requires full builds when multiple pending invalidations include a front m
     fs.writeFileSync(firstArticle, "---\ntitle: One changed\n---\n\n# one body\n");
     state.invalidate("posts/two.md");
     fs.writeFileSync(secondArticle, "---\ntitle: Two\n---\n\n# two body again\n");
-    assert.equal(state.shouldUseIncrementalBuild(), true);
+    assert.equal(state.shouldUseIncrementalBuild(), false);
   } finally {
     state.stopRecovery();
     fs.rmSync(input, { recursive: true, force: true });
@@ -977,4 +988,29 @@ test("starts real Eleventy serve and broadcasts LiveReload", { skip: !hasRealEle
     }
     removeEleventyFixture(fixture);
   }
+});
+
+test("root and multiple paths require full builds and partial results keep stale URLs", (t) => {
+  const state = createBuildState(__dirname);
+  t.after(() => state.stopRecovery());
+  const a = { inputPath: __filename, url: "/a/" };
+  const b = { inputPath: require.resolve("./eleventy-local-preview.cjs"), url: "/b/" };
+  state.update([a, b]);
+  state.invalidate();
+  state.invalidate(path.basename(a.inputPath));
+  assert.equal(state.shouldUseIncrementalBuild(), false);
+  state.begin();
+  state.update([a, b]);
+  state.invalidate(path.basename(a.inputPath));
+  state.invalidate(path.basename(b.inputPath));
+  assert.equal(state.shouldUseIncrementalBuild(), false);
+  state.begin({ incremental: true });
+  state.update([b], { incremental: true });
+  assert.equal(state.ready, false);
+  assert.equal(state.get(a.inputPath).url, "/a/");
+  assert.equal(state.pendingInvalidations.size, 1);
+  assert.equal(state.shouldUseIncrementalBuild(), false);
+  state.begin();
+  state.update([a, b]);
+  assert.equal(state.ready, true);
 });

@@ -130,7 +130,7 @@ function createBuildState(input, options = {}) {
     activeBuildGeneration: 0,
     invalidationAt: 0,
     invalidationPath: "",
-    invalidationSnapshot: null,
+    needsFullBuild: false,
     pendingInvalidations: new Map(),
     pendingRootGeneration: 0,
     lastBuildCompletedAt: 0,
@@ -294,6 +294,7 @@ function createBuildState(input, options = {}) {
     state.activeBuild = null;
     state.watchAttemptPending = false;
     state.watchAttemptStartedAt = 0;
+    state.needsFullBuild = true;
     state.lastBuildOutcome = "failed";
     state.lastBuildFailureReason = reason;
     state.lastBuildFailedAt = current;
@@ -348,24 +349,12 @@ function createBuildState(input, options = {}) {
     state.watchAttemptStartedAt = 0;
   };
   state.shouldUseIncrementalBuild = () => {
-    if (!state.hasCompletedBuild) return false;
-    if (state.pendingRootGeneration > 0 || state.pendingInvalidations.size === 0) {
-      if (!state.invalidationPath || state.invalidationPath === ".") return false;
-    }
-    const pendingEntries = [...state.pendingInvalidations.entries()];
-    if (pendingEntries.length === 0) {
-      const metadataPath = normalizeMetadataPath(state.invalidationPath);
-      const snapshot = state.invalidationSnapshot;
-      if (!state.entries.has(metadataPath) || snapshot?.path !== metadataPath) return false;
-      const currentFrontMatter = readFrontMatter(path.resolve(state.inputRoot, metadataPath));
-      return currentFrontMatter !== null && currentFrontMatter === snapshot.frontMatter;
-    }
-    for (const [metadataPath, pending] of pendingEntries) {
-      if (!state.entries.has(metadataPath)) return false;
-      const currentFrontMatter = readFrontMatter(path.resolve(state.inputRoot, metadataPath));
-      if (currentFrontMatter === null || currentFrontMatter !== pending.frontMatter) return false;
-    }
-    return true;
+    if (!state.hasCompletedBuild || state.needsFullBuild || state.pendingRootGeneration ||
+        state.pendingInvalidations.size !== 1) return false;
+    const [metadataPath, pending] = state.pendingInvalidations.entries().next().value;
+    if (!state.entries.has(metadataPath)) return false;
+    const current = readFrontMatter(path.resolve(state.inputRoot, metadataPath));
+    return current !== null && current === pending.frontMatter;
   };
   state.wasIncrementalBuild = () => state.buildIncremental;
   state.update = (results, { incremental = false } = {}) => {
@@ -408,27 +397,21 @@ function createBuildState(input, options = {}) {
         url,
       });
     }
-    const deleteMissingOrUnchangedEntry = (metadataPath) => {
-      const invalidatedPath = path.resolve(state.inputRoot, metadataPath);
-      if (!fs.existsSync(invalidatedPath) || (state.entries.has(metadataPath) && !updatedPaths.has(metadataPath))) {
-        entries.delete(metadataPath);
-      }
-    };
-    if (incremental && state.hasCompletedBuild) {
-      for (const [metadataPath, pending] of state.pendingInvalidations) {
-        if (pending.generation > state.activeBuildGeneration) continue;
-        deleteMissingOrUnchangedEntry(metadataPath);
-      }
-    }
-    for (const [metadataPath, pending] of [...state.pendingInvalidations.entries()]) {
+    if (!incremental) state.needsFullBuild = false;
+    for (const [metadataPath, pending] of state.pendingInvalidations) {
       if (pending.generation > state.activeBuildGeneration) continue;
-      const invalidatedPath = path.resolve(state.inputRoot, metadataPath);
-      if (!incremental) {
-        state.pendingInvalidations.delete(metadataPath);
-      } else if (!fs.existsSync(invalidatedPath) || updatedPaths.has(metadataPath)
-        || (state.entries.has(metadataPath) && !updatedPaths.has(metadataPath))) {
-        state.pendingInvalidations.delete(metadataPath);
+      if (incremental) {
+        if (!fs.existsSync(path.resolve(state.inputRoot, metadataPath))) {
+          entries.delete(metadataPath);
+        } else if (!updatedPaths.has(metadataPath)) {
+          // Absence from a partial result is not proof of deletion. Keep
+          // the last URL stale until an authoritative full build runs.
+          state.needsFullBuild = true;
+          state.invalidationPath = metadataPath;
+          continue;
+        }
       }
+      state.pendingInvalidations.delete(metadataPath);
     }
     if (state.pendingRootGeneration > 0 && state.pendingRootGeneration <= state.activeBuildGeneration && !incremental) {
       state.pendingRootGeneration = 0;
@@ -443,7 +426,6 @@ function createBuildState(input, options = {}) {
       clearDegraded();
       state.invalidationAt = 0;
       state.invalidationPath = "";
-      state.invalidationSnapshot = null;
       state.pendingInvalidations.clear();
       state.pendingRootGeneration = 0;
       state.recoveryAttempts = 0;
@@ -479,21 +461,21 @@ function createBuildState(input, options = {}) {
     state.invalidationAt = current;
     const absoluteArticlePath = path.resolve(state.inputRoot, articlePath);
     const relativeArticlePath = path.relative(state.inputRoot, absoluteArticlePath);
-    state.invalidationPath = articlePath && relativeArticlePath && !relativeArticlePath.startsWith(".." + path.sep) && !path.isAbsolute(relativeArticlePath)
+    state.invalidationPath = articlePath && relativeArticlePath && relativeArticlePath !== ".." && !relativeArticlePath.startsWith(".." + path.sep) && !path.isAbsolute(relativeArticlePath)
       ? normalizeMetadataPath(relativeArticlePath)
       : ".";
-    state.invalidationSnapshot = state.invalidationPath === "."
-      ? null
-      : {
-        path: state.invalidationPath,
-        frontMatter: readFrontMatter(path.resolve(state.inputRoot, state.invalidationPath)),
-      };
     if (state.invalidationPath === ".") {
       state.pendingRootGeneration = state.invalidationGeneration;
     } else {
+      const pending = state.pendingInvalidations.get(state.invalidationPath);
+      // The first write during an active build belongs to the next batch.
+      // Within that batch keep the original baseline, including null.
+      const covered = state.activeBuild && pending && pending.generation <= state.activeBuildGeneration;
       state.pendingInvalidations.set(state.invalidationPath, {
         generation: state.invalidationGeneration,
-        frontMatter: state.invalidationSnapshot.frontMatter,
+        frontMatter: pending && !covered
+          ? pending.frontMatter
+          : readFrontMatter(absoluteArticlePath),
       });
     }
     // Degraded is sticky until a build starts/succeeds. New edits still update
