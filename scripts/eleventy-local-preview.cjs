@@ -157,6 +157,7 @@ function createBuildState(input, options = {}) {
     generationDeadlineAt: 0,
     lastRecoveryAttemptAt: 0,
     lastRecoveryError: "",
+    replayChange: null,
     watchAttemptPending: false,
     watchAttemptStartedAt: 0,
   };
@@ -250,13 +251,18 @@ function createBuildState(input, options = {}) {
       let recoveryPath = path.resolve(inputRoot, state.invalidationPath);
       const relativePath = path.relative(inputRoot, recoveryPath);
       if (relativePath.startsWith(".." + path.sep) || path.isAbsolute(relativePath)) return;
-      // A deleted article no longer has an mtime to touch. Walk up to the
-      // nearest existing directory so the watcher still receives a
-      // notification after a coalesced delete event.
-      while (!fs.existsSync(recoveryPath) && recoveryPath !== inputRoot) {
-        recoveryPath = path.dirname(recoveryPath);
+      // Touching a directory does not produce a file change in Eleventy.
+      // Replay the same event as the unlink hook when a post-delete
+      // invalidation arrives after the watcher already consumed the unlink.
+      if (state.replayChange && relativePath && !fs.existsSync(recoveryPath)) {
+        state.replayChange(normalizeMetadataPath(path.relative(process.cwd(), recoveryPath)));
+      } else {
+        // Fallback for projects without an accessible watcher.
+        while (!fs.existsSync(recoveryPath) && recoveryPath !== inputRoot) {
+          recoveryPath = path.dirname(recoveryPath);
+        }
+        fs.utimesSync(recoveryPath, new Date(), new Date());
       }
-      fs.utimesSync(recoveryPath, new Date(), new Date());
     } catch (error) {
       // The update may still be writing the file. Continue within the bounded
       // recovery budget and surface the last error in diagnostics.
@@ -925,9 +931,10 @@ async function main(argv = process.argv.slice(2)) {
       // Eleventy 3.1 handles add/change through watchRun but only deletes from
       // its search cache on unlink. Schedule the same rebuild for deletions so
       // removed articles/assets leave the preview output and metadata map.
-      watcher.on("unlink", (changedPath) => {
+      buildState.replayChange = (changedPath) => {
         if (!stopping) watcher.emit("change", changedPath);
-      });
+      };
+      watcher.on("unlink", buildState.replayChange);
     }
   } catch (error) {
     buildState?.stopRecovery?.();
