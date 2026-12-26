@@ -2,6 +2,7 @@ package services
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"hugo-cms/pkg/config"
@@ -84,6 +85,8 @@ func (lease *LocalPreviewCleanupLease) Release() {
 // for Eleventy, a temporary project-root overlay. Activity is tracked per
 // site runtime, independently of browser tabs and editor revision counters.
 type LocalPreviewWorkspaceManager struct {
+	writers         map[string]*localPreviewWriter
+	writes          sync.WaitGroup
 	root            string
 	mu              sync.Mutex
 	workspaces      map[string]LocalPreviewWorkspace
@@ -111,6 +114,7 @@ func NewLocalPreviewWorkspaceManager(root string) (*LocalPreviewWorkspaceManager
 	}
 	return &LocalPreviewWorkspaceManager{
 		root:            absRoot,
+		writers:         make(map[string]*localPreviewWriter),
 		workspaces:      make(map[string]LocalPreviewWorkspace),
 		activities:      make(map[string]time.Time),
 		rebuildRequired: make(map[string]bool),
@@ -216,21 +220,78 @@ func (m *LocalPreviewWorkspaceManager) Touch(siteID string) {
 	}
 }
 
+var ErrLocalPreviewStaleUpdate = errors.New("superseded preview update")
+
+// The lifecycle read gate protects against detach, while this channel
+// serializes mutations independently of navigation and other sites.
+type localPreviewWriter struct {
+	slot      chan struct{}
+	revisions map[string]uint64
+	clients   []string
+}
+
+func (m *LocalPreviewWorkspaceManager) acquireWriter(ctx context.Context, siteID string, generation uint64, transitioning bool) (*localPreviewWriter, LocalPreviewWorkspace, bool, error) {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, LocalPreviewWorkspace{}, false, fmt.Errorf("local preview workspace manager is closed")
+	}
+	if transitioning || m.generations[siteID] != generation {
+		m.mu.Unlock()
+		return nil, LocalPreviewWorkspace{}, false, ErrLocalPreviewCleanupTransition
+	}
+	writer := m.writers[siteID]
+	if writer == nil {
+		writer = &localPreviewWriter{slot: make(chan struct{}, 1), revisions: make(map[string]uint64)}
+		m.writers[siteID] = writer
+	}
+	m.writes.Add(1)
+	m.mu.Unlock()
+	select {
+	case writer.slot <- struct{}{}:
+	case <-ctx.Done():
+		m.writes.Done()
+		return nil, LocalPreviewWorkspace{}, false, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		m.releaseWriter(writer)
+		return nil, LocalPreviewWorkspace{}, false, err
+	}
+	workspace, active := m.Status(siteID)
+	return writer, workspace, active, nil
+}
+
+func (m *LocalPreviewWorkspaceManager) releaseWriter(writer *localPreviewWriter) {
+	<-writer.slot
+	m.writes.Done()
+}
+
+func (m *LocalPreviewWorkspaceManager) publishWorkspace(workspace LocalPreviewWorkspace) LocalPreviewWorkspace {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	workspace.LastActivityAt = m.currentTimeLocked()
+	m.workspaces[workspace.SiteID] = workspace
+	m.activities[workspace.SiteID] = workspace.LastActivityAt
+	return workspace
+}
+
 // Update applies a site-scoped shadow update. The client revision is accepted
 // only as request metadata; ordering is assigned by this server-side critical
 // section so independent browser tabs cannot permanently reject each other's
 // revisions. Every accepted request receives the next server revision.
 func (m *LocalPreviewWorkspaceManager) Update(runtime config.SiteRuntime, articlePath string, clientRevision uint64, content []byte) (LocalPreviewWorkspace, bool, bool, error) {
-	return m.update(runtime, articlePath, clientRevision, content, nil)
+	return m.UpdateFromClient(context.Background(), "", runtime, articlePath, clientRevision, content, nil)
 }
 
 // UpdateWithBeforeWrite applies an update after running beforeWrite once the
 // site workspace and article path have been validated.
 func (m *LocalPreviewWorkspaceManager) UpdateWithBeforeWrite(runtime config.SiteRuntime, articlePath string, clientRevision uint64, content []byte, beforeWrite func() error) (LocalPreviewWorkspace, bool, bool, error) {
-	return m.update(runtime, articlePath, clientRevision, content, beforeWrite)
+	return m.UpdateFromClient(context.Background(), "", runtime, articlePath, clientRevision, content, beforeWrite)
 }
 
-func (m *LocalPreviewWorkspaceManager) update(runtime config.SiteRuntime, articlePath string, clientRevision uint64, content []byte, beforeWrite func() error) (LocalPreviewWorkspace, bool, bool, error) {
+// UpdateFromClient compares sequence numbers only within one editor instance.
+// Clients without a token retain the original last-writer-wins behavior.
+func (m *LocalPreviewWorkspaceManager) UpdateFromClient(ctx context.Context, clientID string, runtime config.SiteRuntime, articlePath string, clientRevision uint64, content []byte, beforeWrite func() error) (LocalPreviewWorkspace, bool, bool, error) {
 	if clientRevision == 0 {
 		return LocalPreviewWorkspace{}, false, false, fmt.Errorf("local preview revision must be greater than zero")
 	}
@@ -252,16 +313,28 @@ func (m *LocalPreviewWorkspaceManager) update(runtime config.SiteRuntime, articl
 
 	gate, generation, transitioning := m.acquireReadGate(runtime.ID)
 	defer gate.RUnlock()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return LocalPreviewWorkspace{}, false, false, fmt.Errorf("local preview workspace manager is closed")
+	writer, workspace, exists, err := m.acquireWriter(ctx, runtime.ID, generation, transitioning)
+	if err != nil {
+		return LocalPreviewWorkspace{}, false, false, err
 	}
-	if transitioning || m.generations[runtime.ID] != generation {
-		return LocalPreviewWorkspace{}, false, false, ErrLocalPreviewCleanupTransition
+	defer m.releaseWriter(writer)
+	if clientID != "" && clientRevision <= writer.revisions[clientID] {
+		return workspace, false, false, ErrLocalPreviewStaleUpdate
 	}
-	now := m.currentTimeLocked()
-	workspace, exists := m.workspaces[runtime.ID]
+	publish := func() LocalPreviewWorkspace {
+		if clientID != "" {
+			// Keep ordering metadata bounded even across repeated page loads.
+			if _, known := writer.revisions[clientID]; !known {
+				if len(writer.clients) >= 128 {
+					delete(writer.revisions, writer.clients[0])
+					writer.clients = writer.clients[1:]
+				}
+				writer.clients = append(writer.clients, clientID)
+			}
+			writer.revisions[clientID] = clientRevision
+		}
+		return m.publishWorkspace(workspace)
+	}
 	created := false
 	if !exists {
 		workspaceRoot := filepath.Join(m.root, runtime.ID)
@@ -302,6 +375,12 @@ func (m *LocalPreviewWorkspaceManager) update(runtime config.SiteRuntime, articl
 	}
 
 	target := SafeJoin(workspace.ContentDir, "", articlePath)
+	if err := ctx.Err(); err != nil {
+		if created {
+			_ = os.RemoveAll(filepath.Join(m.root, runtime.ID))
+		}
+		return LocalPreviewWorkspace{}, false, false, err
+	}
 	if target == "" {
 		if created {
 			_ = os.RemoveAll(filepath.Dir(workspace.ContentDir))
@@ -309,10 +388,7 @@ func (m *LocalPreviewWorkspaceManager) update(runtime config.SiteRuntime, articl
 		return LocalPreviewWorkspace{}, false, false, fmt.Errorf("invalid local preview workspace path")
 	}
 	if existing, err := os.ReadFile(target); err == nil && bytes.Equal(existing, content) {
-		workspace.LastActivityAt = now
-		m.workspaces[runtime.ID] = workspace
-		m.activities[runtime.ID] = now
-		return workspace, created, false, nil
+		return publish(), created, false, nil
 	} else if err != nil && !os.IsNotExist(err) {
 		if created {
 			_ = os.RemoveAll(filepath.Dir(workspace.ContentDir))
@@ -327,6 +403,15 @@ func (m *LocalPreviewWorkspaceManager) update(runtime config.SiteRuntime, articl
 			return LocalPreviewWorkspace{}, false, false, err
 		}
 	}
+	// An editor may have timed out during metadata invalidation. Once the
+	// atomic write starts, keep the site writer and lifecycle gate through
+	// publication so a concurrent delete or cleanup cannot overtake it.
+	if err := ctx.Err(); err != nil {
+		if created {
+			_ = os.RemoveAll(filepath.Join(m.root, runtime.ID))
+		}
+		return LocalPreviewWorkspace{}, false, false, err
+	}
 	if err := writeLocalPreviewFileAtomic(target, content); err != nil {
 		if created {
 			_ = os.RemoveAll(filepath.Dir(workspace.ContentDir))
@@ -334,10 +419,7 @@ func (m *LocalPreviewWorkspaceManager) update(runtime config.SiteRuntime, articl
 		return LocalPreviewWorkspace{}, false, false, err
 	}
 	workspace.Revision++
-	workspace.LastActivityAt = now
-	m.workspaces[runtime.ID] = workspace
-	m.activities[runtime.ID] = now
-	return workspace, created, true, nil
+	return publish(), created, true, nil
 }
 
 // Status reports the current site workspace. There is no stale or ownership
@@ -508,22 +590,15 @@ func (m *LocalPreviewWorkspaceManager) SyncContentResource(runtime config.SiteRu
 
 	gate, generation, transitioning := m.acquireReadGate(runtime.ID)
 	defer gate.RUnlock()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return false, fmt.Errorf("local preview workspace manager is closed")
+	writer, workspace, active, err := m.acquireWriter(context.Background(), runtime.ID, generation, transitioning)
+	if err != nil {
+		return false, err
 	}
-	if transitioning || m.generations[runtime.ID] != generation {
-		return false, ErrLocalPreviewCleanupTransition
-	}
-	workspace, active := m.workspaces[runtime.ID]
+	defer m.releaseWriter(writer)
 	if !active {
 		return false, nil
 	}
-	now := m.currentTimeLocked()
-	m.activities[runtime.ID] = now
-	workspace.LastActivityAt = now
-	m.workspaces[runtime.ID] = workspace
+	m.publishWorkspace(workspace)
 	target := SafeJoin(workspace.ContentDir, "", relative)
 	if target == "" {
 		return false, fmt.Errorf("invalid local preview resource target")
@@ -598,6 +673,9 @@ func (m *LocalPreviewWorkspaceManager) Shutdown() error {
 		return nil
 	}
 	m.closed = true
+	m.mu.Unlock()
+	m.writes.Wait()
+	m.mu.Lock()
 	m.workspaces = make(map[string]LocalPreviewWorkspace)
 	m.activities = make(map[string]time.Time)
 	m.rebuildRequired = make(map[string]bool)
