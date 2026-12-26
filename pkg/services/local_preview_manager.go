@@ -66,6 +66,7 @@ type managedLocalPreviewProcess struct {
 	tree        *localPreviewProcessTree
 	cancel      context.CancelFunc
 	done        chan struct{} // process termination; closed before cleanup starts
+	readySince  time.Time     // protected by the site lock
 	cleanupDone chan struct{}
 	stderr      *cappedBuffer
 	cleanup     func() error
@@ -192,6 +193,11 @@ type LocalPreviewManager struct {
 	manualStops  map[string]bool
 	shuttingDown bool
 
+	breakers        map[string]previewBreaker
+	startGate       chan struct{}
+	cleanupGate     chan struct{}
+	resourceMonitor previewResourceMonitor
+
 	supervisorCancel context.CancelFunc
 	supervisorDone   chan struct{}
 	supervisorState  map[string]LocalPreviewSupervisorStatus
@@ -213,6 +219,9 @@ func NewLocalPreviewManager(lifecycle *LocalPreviewLifecycle) *LocalPreviewManag
 		processes:         make(map[string]*managedLocalPreviewProcess),
 		siteLocks:         make(map[string]*sync.Mutex),
 		manualStops:       make(map[string]bool),
+		breakers:          make(map[string]previewBreaker),
+		startGate:         make(chan struct{}, 1),
+		cleanupGate:       make(chan struct{}, 2),
 		supervisorState:   make(map[string]LocalPreviewSupervisorStatus),
 		commandFactory:    generatorLocalPreviewCommand,
 		processTerminator: terminateManagedLocalPreviewProcess,
@@ -292,7 +301,7 @@ func (m *LocalPreviewManager) StopIdle(ctx context.Context, workspaceManager *Lo
 		if !claimed {
 			continue
 		}
-		if err := m.Stop(ctx, siteID); err != nil {
+		if err := m.stop(ctx, siteID, true); err != nil {
 			workspaceManager.CancelCleanup(&cleanup)
 			errs = append(errs, fmt.Errorf("stop idle local preview for site %q: %w", siteID, err))
 			continue
@@ -424,8 +433,6 @@ func (m *LocalPreviewManager) ensureReadyRuntimeContext(ctx context.Context, run
 	if !localPreviewGeneratorSupported(runtime.Generator) {
 		return LocalPreviewProcessSlot{}, fmt.Errorf("local live preview is not supported for generator %q", runtime.Generator)
 	}
-	m.setManualStop(runtime.ID, false)
-
 	previewURL := strings.TrimSpace(runtime.LocalPreview.URL)
 	if previewURL == "" {
 		var err error
@@ -443,6 +450,10 @@ func (m *LocalPreviewManager) ensureReadyRuntimeContext(ctx context.Context, run
 		return LocalPreviewProcessSlot{}, errLocalPreviewShuttingDown
 	}
 
+	if err := m.previewBlocked(runtime.ID); err != nil {
+		return LocalPreviewProcessSlot{}, err
+	}
+	m.setManualStop(runtime.ID, false)
 	if slot, ok := m.lifecycle.Get(runtime.ID); ok {
 		process := m.process(runtime.ID)
 		switch slot.State {
@@ -450,7 +461,8 @@ func (m *LocalPreviewManager) ensureReadyRuntimeContext(ctx context.Context, run
 			if process != nil && !process.exited() {
 				return slot, nil
 			}
-			_, _ = m.lifecycle.Transition(runtime.ID, LocalPreviewFailed, errors.New("local preview process is not running"))
+			// Keep Ready until the termination path can transition to
+			// Stopping on failure, preserving ownership of the tree.
 		case LocalPreviewFailed:
 			// Cleanup below before allocating another port.
 		case LocalPreviewStopped:
@@ -458,7 +470,19 @@ func (m *LocalPreviewManager) ensureReadyRuntimeContext(ctx context.Context, run
 		case LocalPreviewStarting, LocalPreviewStopping:
 			return LocalPreviewProcessSlot{}, fmt.Errorf("local preview for site %q is unexpectedly %s", runtime.ID, slot.State)
 		}
-		m.cleanupFailedSlotLocked(runtime.ID, process, nil)
+		if err := m.cleanupFailedSlotLocked(runtime.ID, process, nil); err != nil {
+			return LocalPreviewProcessSlot{}, err
+		}
+	}
+
+	if err := m.previewBlocked(runtime.ID); err != nil {
+		return LocalPreviewProcessSlot{}, err
+	}
+	select {
+	case m.startGate <- struct{}{}:
+		defer func() { <-m.startGate }()
+	case <-ctx.Done():
+		return LocalPreviewProcessSlot{}, ctx.Err()
 	}
 
 	startAttempts := m.startAttempts
@@ -473,6 +497,12 @@ func (m *LocalPreviewManager) ensureReadyRuntimeContext(ctx context.Context, run
 			return LocalPreviewProcessSlot{}, errLocalPreviewShuttingDown
 		}
 
+		if err := ctx.Err(); err != nil {
+			return LocalPreviewProcessSlot{}, err
+		}
+		if err := m.previewBlocked(runtime.ID); err != nil {
+			return LocalPreviewProcessSlot{}, err
+		}
 		slot, err := m.lifecycle.Reserve(runtime.ID, localPreviewPortAvailable)
 		if err != nil {
 			return LocalPreviewProcessSlot{}, err
@@ -484,7 +514,9 @@ func (m *LocalPreviewManager) ensureReadyRuntimeContext(ctx context.Context, run
 		process, err := m.startProcess(ctx, runtime, slot.Port, previewURL)
 		if err != nil {
 			lastErr = err
-			m.cleanupFailedSlotLocked(runtime.ID, process, err)
+			if stopErr := m.cleanupFailedSlotLocked(runtime.ID, process, err); stopErr != nil {
+				return LocalPreviewProcessSlot{}, stopErr
+			}
 			continue
 		}
 		if m.isShuttingDown() {
@@ -494,7 +526,9 @@ func (m *LocalPreviewManager) ensureReadyRuntimeContext(ctx context.Context, run
 
 		if err := m.waitUntilReady(ctx, process, runtime, slot.Port); err != nil {
 			lastErr = err
-			m.cleanupFailedSlotLocked(runtime.ID, process, err)
+			if stopErr := m.cleanupFailedSlotLocked(runtime.ID, process, err); stopErr != nil {
+				return LocalPreviewProcessSlot{}, stopErr
+			}
 			continue
 		}
 
@@ -509,12 +543,28 @@ func (m *LocalPreviewManager) ensureReadyRuntimeContext(ctx context.Context, run
 		}
 		if process.exited() {
 			lastErr = process.processError()
-			m.cleanupFailedSlotLocked(runtime.ID, process, lastErr)
+			if stopErr := m.cleanupFailedSlotLocked(runtime.ID, process, lastErr); stopErr != nil {
+				return LocalPreviewProcessSlot{}, stopErr
+			}
 			continue
 		}
+		if err := m.previewBlocked(runtime.ID); err != nil {
+			m.cleanupFailedSlotLocked(runtime.ID, process, err)
+			return LocalPreviewProcessSlot{}, err
+		}
+		process.readySince = time.Now()
+		m.mu.Lock()
+		if b, ok := m.breakers[runtime.ID]; ok && b.reason == "" {
+			b.stableAt = process.readySince.Add(previewStablePeriod)
+			m.breakers[runtime.ID] = b
+		}
+		m.mu.Unlock()
 		return readySlot, nil
 	}
 
+	if ctx.Err() == nil {
+		m.recordPreviewFailure(runtime.ID, time.Time{})
+	}
 	if lastErr == nil {
 		lastErr = errors.New("local preview failed to start")
 	}
@@ -570,11 +620,11 @@ func (m *LocalPreviewManager) startProcess(_ context.Context, runtime config.Sit
 		cleanup:     cleanup,
 	}
 	m.setProcess(runtime.ID, process)
+	m.watchPreviewResources()
 
 	go func() {
 		process.setWaitErr(cmd.Wait())
 		close(process.done)
-		go process.finishCleanup(runtime.ID)
 		m.handleProcessExit(runtime.ID, process)
 	}()
 
@@ -650,21 +700,25 @@ func localPreviewHTTPReady(address string) (bool, error) {
 	return false, lastErr
 }
 
-func (m *LocalPreviewManager) cleanupFailedSlotLocked(siteID string, process *managedLocalPreviewProcess, processErr error) {
+func (m *LocalPreviewManager) cleanupFailedSlotLocked(siteID string, process *managedLocalPreviewProcess, processErr error) error {
 	if process != nil {
 		stopCtx, cancel := context.WithTimeout(context.Background(), DefaultLocalPreviewStopTimeout)
 		terminationErr := m.processTerminator(stopCtx, siteID, process)
 		cancel()
 		if terminationErr != nil {
-			slog.Error("Local preview process tree did not terminate during startup cleanup", "site", siteID, "error", terminationErr)
-			return
+			_, _ = m.lifecycle.Transition(siteID, LocalPreviewStopping, terminationErr)
+			m.recordPreviewFailure(siteID, time.Time{})
+			return terminationErr
 		}
-		m.removeProcessIfCurrent(siteID, process)
+		m.releaseTerminatedProcess(siteID, process)
+		if !process.readySince.IsZero() {
+			m.recordPreviewFailure(siteID, process.readySince)
+		}
 	}
 
 	slot, ok := m.lifecycle.Get(siteID)
 	if !ok {
-		return
+		return nil
 	}
 	if processErr == nil {
 		processErr = errors.New("local preview process is not running")
@@ -676,7 +730,25 @@ func (m *LocalPreviewManager) cleanupFailedSlotLocked(siteID string, process *ma
 	if slot, ok = m.lifecycle.Get(siteID); ok && slot.State == LocalPreviewFailed {
 		_, _ = m.lifecycle.Transition(siteID, LocalPreviewStopped, nil)
 	}
-	_ = m.lifecycle.Release(siteID)
+	return m.lifecycle.Release(siteID)
+}
+
+// Bound asynchronous filesystem cleanup. When saturated the terminating
+// site pays the cost synchronously without holding the manager map lock.
+func (m *LocalPreviewManager) releaseTerminatedProcess(siteID string, process *managedLocalPreviewProcess) {
+	m.removeProcessIfCurrent(siteID, process)
+	if process.cmd == nil || process.cmd.Process == nil || process.cleanupDone == nil {
+		return
+	}
+	select {
+	case m.cleanupGate <- struct{}{}:
+		go func() {
+			defer func() { <-m.cleanupGate }()
+			process.finishCleanup(siteID)
+		}()
+	default:
+		process.finishCleanup(siteID)
+	}
 }
 
 func (m *LocalPreviewManager) handleProcessExit(siteID string, process *managedLocalPreviewProcess) {
@@ -697,25 +769,29 @@ func (m *LocalPreviewManager) handleProcessExit(siteID string, process *managedL
 		// wrapper child still holds the process group alive.
 		return
 	}
-	m.removeProcessIfCurrent(siteID, process)
-	switch slot.State {
-	case LocalPreviewReady:
-		_, _ = m.lifecycle.Transition(siteID, LocalPreviewFailed, process.processError())
+	// Wait has closed done before acquiring this lock. Stop may thus wait
+	// for the wrapper without waiting for this callback to run.
+	if err := m.cleanupFailedSlotLocked(siteID, process, process.processError()); err != nil {
+		slog.Error("Failed to reap local preview descendants", "site", siteID, "error", err)
 	}
 }
 
 func (m *LocalPreviewManager) Stop(ctx context.Context, siteID string) error {
+	// Automatic shadow switching uses this path too.
 	return m.stop(ctx, siteID, true)
 }
 
 func (m *LocalPreviewManager) stop(ctx context.Context, siteID string, suppressRestart bool) error {
-	if suppressRestart {
-		m.setManualStop(siteID, true)
-	}
 	lock := m.siteLock(siteID)
 	lock.Lock()
 	defer lock.Unlock()
+	if suppressRestart {
+		m.setManualStop(siteID, true)
+	}
+	return m.stopLocked(ctx, siteID)
+}
 
+func (m *LocalPreviewManager) stopLocked(ctx context.Context, siteID string) error {
 	process := m.process(siteID)
 	slot, ok := m.lifecycle.Get(siteID)
 	if !ok {
@@ -737,7 +813,17 @@ func (m *LocalPreviewManager) stop(ctx context.Context, siteID string, suppressR
 	if err := m.processTerminator(ctx, siteID, process); err != nil {
 		return err
 	}
-	m.removeProcessIfCurrent(siteID, process)
+	m.releaseTerminatedProcess(siteID, process)
+	m.mu.Lock()
+	if b, ok := m.breakers[siteID]; ok && b.reason == "" && !b.stableAt.IsZero() {
+		if !time.Now().Before(b.stableAt) {
+			delete(m.breakers, siteID)
+		} else {
+			b.stableAt = time.Time{}
+			m.breakers[siteID] = b
+		}
+	}
+	m.mu.Unlock()
 
 	if current, exists := m.lifecycle.Get(siteID); exists {
 		switch current.State {
@@ -763,6 +849,9 @@ func (m *LocalPreviewManager) RestartRuntime(ctx context.Context, runtime config
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := m.previewBlocked(runtime.ID); err != nil {
+		return err
+	}
 	m.setManualStop(runtime.ID, false)
 	if err := m.stop(ctx, runtime.ID, false); err != nil {
 		return fmt.Errorf("stop local preview process for refresh for site %q: %w", runtime.ID, err)
@@ -778,6 +867,16 @@ func (m *LocalPreviewManager) RestartRuntime(ctx context.Context, runtime config
 // cleanup. The next preview request can then recreate the workspace from the
 // current production repository tree.
 func (m *LocalPreviewManager) ResetRuntime(ctx context.Context, siteID string, workspaceManager *LocalPreviewWorkspaceManager) error {
+	return m.resetRuntime(ctx, siteID, workspaceManager, false)
+}
+
+// StopAndReset is reserved for explicit user requests. Automatic workspace
+// repairs and Git sync must preserve a tripped resource breaker.
+func (m *LocalPreviewManager) StopAndReset(ctx context.Context, siteID string, workspaceManager *LocalPreviewWorkspaceManager) error {
+	return m.resetRuntime(ctx, siteID, workspaceManager, true)
+}
+
+func (m *LocalPreviewManager) resetRuntime(ctx context.Context, siteID string, workspaceManager *LocalPreviewWorkspaceManager, manual bool) error {
 	if m == nil {
 		return errors.New("local preview manager is nil")
 	}
@@ -806,6 +905,11 @@ func (m *LocalPreviewManager) ResetRuntime(ctx context.Context, siteID string, w
 	if _, err := workspaceManager.FinishCleanup(&cleanup); err != nil {
 		workspaceManager.CancelCleanup(&cleanup)
 		return fmt.Errorf("detach local preview workspace for site %q: %w", siteID, err)
+	}
+	if manual {
+		m.mu.Lock()
+		delete(m.breakers, siteID)
+		m.mu.Unlock()
 	}
 	workspaceManager.ClearRebuildRequired(siteID)
 	return nil

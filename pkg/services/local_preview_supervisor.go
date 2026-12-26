@@ -184,102 +184,56 @@ func (m *LocalPreviewManager) runPersistentPreviewSite(ctx context.Context, site
 		})
 		slog.Error("Local Live Preview supervisor has invalid refresh schedule", "site", site.ID, "error", err)
 	}
-	backoff := persistentPreviewInitialBackoff
-	nextAttempt := time.Now()
-
-	for {
-		if ctx.Err() != nil {
-			m.setSupervisorStatus(site.ID, LocalPreviewSupervisorStatus{
-				State:           LocalPreviewSupervisorStateStopped,
-				RefreshTimezone: EffectiveLocalPreviewRefreshTimezone(refresh),
-			})
-			return
-		}
-
-		now := time.Now()
-		if !m.isManuallyStopped(site.ID) && !nextRefresh.IsZero() && !now.Before(nextRefresh) {
-			refreshSucceeded := true
-			m.setSupervisorStatus(site.ID, LocalPreviewSupervisorStatus{
-				State:           LocalPreviewSupervisorStateStarting,
-				NextRefreshAt:   nextRefresh,
-				RefreshTimezone: EffectiveLocalPreviewRefreshTimezone(refresh),
-			})
-			if err := m.restartPersistentPreview(ctx, site, workspaceManager); err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				m.setSupervisorStatus(site.ID, LocalPreviewSupervisorStatus{
-					State:           LocalPreviewSupervisorStateRetrying,
-					NextRefreshAt:   nextRefresh,
-					RefreshTimezone: EffectiveLocalPreviewRefreshTimezone(refresh),
-				})
-				slog.Warn("Scheduled Local Live Preview refresh failed", "site", site.ID, "error", err)
-				refreshSucceeded = false
-				nextAttempt = now.Add(backoff)
-				backoff = nextPreviewBackoff(backoff)
-			} else {
-				backoff = persistentPreviewInitialBackoff
-				nextAttempt = now
-			}
-			nextRefresh, err = NextLocalPreviewRefresh(now.Add(time.Second), refresh)
-			if err != nil {
-				nextRefresh = time.Time{}
-			}
-			if refreshSucceeded {
-				m.setSupervisorStatus(site.ID, LocalPreviewSupervisorStatus{
-					State:           LocalPreviewSupervisorStateRunning,
-					NextRefreshAt:   nextRefresh,
-					RefreshTimezone: EffectiveLocalPreviewRefreshTimezone(refresh),
-				})
-			}
-		}
-
-		if !m.isManuallyStopped(site.ID) && !now.Before(nextAttempt) {
-			slot, ready := m.Status(site.ID)
+	setStatus := func(state string) {
+		m.setSupervisorStatus(site.ID, LocalPreviewSupervisorStatus{
+			State:           state,
+			NextRefreshAt:   nextRefresh,
+			RefreshTimezone: EffectiveLocalPreviewRefreshTimezone(refresh),
+		})
+	}
+	defer setStatus(LocalPreviewSupervisorStateStopped)
+	for ctx.Err() == nil {
+		switch {
+		case m.isManuallyStopped(site.ID):
+			setStatus(LocalPreviewSupervisorStateStopped)
+		case m.previewBlocked(site.ID) != nil:
+			setStatus(LocalPreviewSupervisorStateRetrying)
+		default:
+			due := !nextRefresh.IsZero() && !time.Now().Before(nextRefresh)
+			slot, exists := m.Status(site.ID)
 			process := m.process(site.ID)
-			needsStart := !ready || slot.State == LocalPreviewFailed || slot.State == LocalPreviewStopping || process == nil || process.exited()
-			if needsStart {
-				m.setSupervisorStatus(site.ID, LocalPreviewSupervisorStatus{
-					State:           LocalPreviewSupervisorStateStarting,
-					NextRefreshAt:   nextRefresh,
-					RefreshTimezone: EffectiveLocalPreviewRefreshTimezone(refresh),
-				})
-				var err error
-				if slot.State == LocalPreviewStopping {
-					// A failed process-tree stop intentionally leaves the runtime in
-					// Stopping with its mapping intact. Retry that stop before
-					// allocating a new port or starting a replacement process.
+			if due || !exists || slot.State != LocalPreviewReady || process == nil || process.exited() {
+				setStatus(LocalPreviewSupervisorStateStarting)
+				// A failed stop retains its slot. Retry termination before
+				// any replacement, just as for a scheduled refresh.
+				if due || slot.State == LocalPreviewStopping {
 					err = m.restartPersistentPreview(ctx, site, workspaceManager)
 				} else {
 					err = m.ensurePersistentPreview(ctx, site, workspaceManager)
+				}
+				if due {
+					nextRefresh, _ = NextLocalPreviewRefresh(time.Now(), refresh)
 				}
 				if err != nil {
 					if ctx.Err() != nil {
 						return
 					}
-					m.setSupervisorStatus(site.ID, LocalPreviewSupervisorStatus{
-						State:           LocalPreviewSupervisorStateRetrying,
-						NextRefreshAt:   nextRefresh,
-						RefreshTimezone: EffectiveLocalPreviewRefreshTimezone(refresh),
-					})
-					slog.Warn("Local Live Preview supervisor restart failed", "site", site.ID, "error", err)
-					nextAttempt = now.Add(backoff)
-					backoff = nextPreviewBackoff(backoff)
+					// Includes failures before EnsureReady (workspace or stop).
+					if !errors.Is(err, ErrLocalPreviewCleanupTransition) {
+						m.recordPreviewFailure(site.ID, time.Time{})
+					}
+					setStatus(LocalPreviewSupervisorStateRetrying)
+					slog.Warn("Local Live Preview supervisor restart failed", "site", site.ID, "failures", m.PreviewBreakerStatus(site.ID).Failures)
 				} else {
-					backoff = persistentPreviewInitialBackoff
-					nextAttempt = now
-					m.setSupervisorStatus(site.ID, LocalPreviewSupervisorStatus{
-						State:           LocalPreviewSupervisorStateRunning,
-						NextRefreshAt:   nextRefresh,
-						RefreshTimezone: EffectiveLocalPreviewRefreshTimezone(refresh),
-					})
+					setStatus(LocalPreviewSupervisorStateRunning)
 				}
+			} else {
+				setStatus(LocalPreviewSupervisorStateRunning)
 			}
 		}
-
 		select {
 		case <-ctx.Done():
-			continue
+			return
 		case <-time.After(persistentPreviewPollInterval):
 		}
 	}

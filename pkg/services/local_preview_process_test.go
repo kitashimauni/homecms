@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -237,4 +238,92 @@ func readFile(t *testing.T, filename string) string {
 		t.Fatalf("read %s: %v", filename, err)
 	}
 	return string(contents)
+}
+
+func TestUnexpectedWrapperExitRetainsDescendantsUntilReaped(t *testing.T) {
+	if runtime.GOOS == "linux" {
+		t.Run("resource trip", func(t *testing.T) { testUnexpectedWrapperExit(t, true, true) })
+	}
+	t.Run("automatic", func(t *testing.T) { testUnexpectedWrapperExit(t, false, false) })
+	t.Run("failed stop", func(t *testing.T) { testUnexpectedWrapperExit(t, true, false) })
+}
+
+func testUnexpectedWrapperExit(t *testing.T, failFirst, trip bool) {
+	manager, site := newTestLocalPreviewManager(t)
+	defer shutdownTestLocalPreviewManager(t, manager)
+	dir := t.TempDir()
+	pidPath := filepath.Join(dir, "child.pid")
+	signalPath := filepath.Join(dir, "signal")
+	manager.commandFactory = func(ctx context.Context, runtime config.SiteRuntime, port int, _ string) (*exec.Cmd, error) {
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLocalPreviewProcessTreeHelper$")
+		cmd.Env = append(os.Environ(),
+			"HOMECMS_PROCESS_TREE_HELPER=wrapper",
+			"HOMECMS_PROCESS_TREE_MODE=graceful",
+			"HOMECMS_PROCESS_TREE_PORT="+strconv.Itoa(port),
+			"HOMECMS_PROCESS_TREE_PID_PATH="+pidPath,
+			"HOMECMS_PROCESS_TREE_SIGNAL_PATH="+signalPath,
+		)
+		return cmd, nil
+	}
+	// Fail the first tree stop while the child still owns the listener.
+	attempted := false
+	manager.processTerminator = func(ctx context.Context, siteID string, process *managedLocalPreviewProcess) error {
+		if failFirst && !attempted {
+			attempted = true
+			return fmt.Errorf("injected tree termination failure")
+		}
+		return terminateManagedLocalPreviewProcess(ctx, siteID, process)
+	}
+	slot, err := manager.EnsureReady(site)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForFile(t, pidPath)
+	process := manager.process(site.ID)
+	if err := process.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if failFirst {
+		waitForSupervisor(t, func() bool {
+			current, ok := manager.Status(site.ID)
+			return ok && current.Port == slot.Port && current.State == LocalPreviewStopping
+		})
+		if _, err := manager.EnsureReady(site); err == nil || manager.process(site.ID) != process {
+			t.Fatal("replacement permitted before orphan tree was reaped")
+		}
+		select {
+		case <-process.cleanupDone:
+			t.Fatal("cleanup ran with a live child")
+		default:
+		}
+		if trip {
+			// The wrapper is gone and the first termination failed. Wait
+			// for a new sample that can only come from its child.
+			afterExit := time.Now()
+			waitForSupervisor(t, func() bool {
+				u := manager.PreviewResourceStatus(site.ID)
+				return u.SampledAt.After(afterExit) && u.Processes > 0
+			})
+			manager.mu.Lock()
+			manager.blockPreviewLocked(site.ID, "memory")
+			manager.mu.Unlock()
+			waitForSupervisor(t, func() bool { return manager.process(site.ID) == nil })
+			if _, err := manager.EnsureReady(site); err == nil {
+				t.Fatal("stop-only retry cleared the resource breaker")
+			}
+		} else if err := manager.Stop(context.Background(), site.ID); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		waitForSupervisor(t, func() bool {
+			_, exists := manager.Status(site.ID)
+			return !exists && manager.process(site.ID) == nil
+		})
+	}
+	waitForProcessExit(t, pidPath)
+	select {
+	case <-process.cleanupDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cleanup did not run after tree termination")
+	}
 }
