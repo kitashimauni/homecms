@@ -5,6 +5,7 @@ import (
 	"errors"
 	"hugo-cms/pkg/services"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -36,25 +37,15 @@ func UpdateLocalPreviewContent(c *gin.Context) {
 		ErrorConflict(c, "Local Live Preview is disabled for this site")
 		return
 	}
-	value, _ := previewContentSlots.LoadOrStore(runtime.ID, make(chan struct{}, 4))
-	slots := value.(chan struct{})
-	select {
-	case slots <- struct{}{}:
-		defer func() { <-slots }()
-	default:
-		c.Header("Retry-After", "1")
-		c.AbortWithStatus(http.StatusTooManyRequests)
+	release := admitPreviewContent(c, runtime.ID)
+	if release == nil {
 		return
 	}
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 8<<20)
+	defer release()
+	updateCtx, finish := context.WithTimeout(c.Request.Context(), 20*time.Second)
+	defer finish()
 	var req localPreviewContentRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			c.AbortWithStatus(http.StatusRequestEntityTooLarge)
-			return
-		}
-		ErrorBadRequest(c, "Invalid JSON")
+	if !bindPreviewContent(c, &req) {
 		return
 	}
 	if len(req.ClientID) > 64 {
@@ -76,7 +67,7 @@ func UpdateLocalPreviewContent(c *gin.Context) {
 	} else {
 		finalContent = []byte(req.Content)
 	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), services.DefaultLocalPreviewStopTimeout)
+	ctx, cancel := context.WithTimeout(updateCtx, services.DefaultLocalPreviewStopTimeout)
 	if err := services.RecoverLocalPreviewForRuntime(ctx, runtime); err != nil {
 		cancel()
 		slog.Warn("Failed to rebuild Local Live Preview workspace before content update", "site", runtime.ID, "error", err)
@@ -90,8 +81,10 @@ func UpdateLocalPreviewContent(c *gin.Context) {
 		ErrorInternal(c, "Local preview workspace is unavailable")
 		return
 	}
-	updateCtx, finish := context.WithTimeout(c.Request.Context(), 15*time.Second)
-	defer finish()
+	if updateCtx.Err() != nil {
+		c.AbortWithStatus(http.StatusServiceUnavailable)
+		return
+	}
 	workspace, created, applied, err := workspaceManager.UpdateFromClient(updateCtx, req.ClientID, runtime, req.Path, req.Revision, finalContent, func() error {
 		if err := updateCtx.Err(); err != nil {
 			return err
@@ -132,4 +125,39 @@ func UpdateLocalPreviewContent(c *gin.Context) {
 		"revision":    workspace.Revision,
 		"preview_url": runtime.LocalPreview.URL,
 	})
+}
+
+func admitPreviewContent(c *gin.Context, siteID string) func() {
+	value, _ := previewContentSlots.LoadOrStore(siteID, make(chan struct{}, 4))
+	slots := value.(chan struct{})
+	select {
+	case slots <- struct{}{}:
+		return func() { <-slots }
+	default:
+		c.Header("Retry-After", "1")
+		c.AbortWithStatus(http.StatusTooManyRequests)
+		return nil
+	}
+}
+
+func bindPreviewContent(c *gin.Context, req *localPreviewContentRequest) bool {
+	controller := http.NewResponseController(c.Writer)
+	if controller.SetReadDeadline(time.Now().Add(10*time.Second)) == nil {
+		defer controller.SetReadDeadline(time.Time{})
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 8<<20)
+	if err := c.ShouldBindJSON(req); err != nil {
+		var tooLarge *http.MaxBytesError
+		var timeout net.Error
+		switch {
+		case errors.As(err, &tooLarge):
+			c.AbortWithStatus(http.StatusRequestEntityTooLarge)
+		case errors.As(err, &timeout) && timeout.Timeout():
+			c.AbortWithStatus(http.StatusServiceUnavailable)
+		default:
+			ErrorBadRequest(c, "Invalid JSON")
+		}
+		return false
+	}
+	return true
 }

@@ -41,3 +41,38 @@ export function createLocalPreviewQueue() {
         },
     };
 }
+
+// Cancel backoff immediately when superseded, but let an already dispatched
+// request settle so destructive operations drain writes in order.
+export async function sendPreviewSnapshot(send, signal, timeoutMs = 30000) {
+    for (let attempt = 0; !signal.aborted; attempt++) {
+        const request = new AbortController();
+        const timer = setTimeout(() => request.abort(), timeoutMs);
+        let delay;
+        try {
+            return await send(request.signal);
+        } catch (error) {
+            if (signal.aborted) return null;
+            if (![429, 503].includes(error.status) || attempt >= 2) throw error;
+            const retryAfter = error.retryAfter?.trim();
+            const minimum = /^\d+$/.test(retryAfter)
+                ? Number(retryAfter) * 1000
+                : Date.parse(retryAfter) - Date.now();
+            delay = Math.max(250 * 3 ** attempt, minimum || 0);
+            // A longer server cooldown is respected by not retrying at all.
+            if (delay > 5000) throw error;
+        } finally {
+            clearTimeout(timer);
+        }
+        await new Promise(resolve => {
+            const wake = () => {
+                clearTimeout(wait);
+                signal.removeEventListener("abort", wake);
+                resolve();
+            };
+            const wait = setTimeout(wake, delay);
+            signal.addEventListener("abort", wake, { once: true });
+        });
+    }
+    return null;
+}

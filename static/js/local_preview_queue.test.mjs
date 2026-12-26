@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { createLocalPreviewQueue } from "./local_preview_queue.js";
+import { createLocalPreviewQueue, sendPreviewSnapshot } from "./local_preview_queue.js";
 
 it("keeps only the latest snapshot while a slow update fails and drains it before cleanup", async () => {
     const queue = createLocalPreviewQueue();
@@ -26,4 +26,21 @@ it("keeps only the latest snapshot while a slow update fails and drains it befor
     await drained;
     assert.deepEqual(calls, [0, 100, "cleanup"]);
     assert.deepEqual(await Promise.all(writes), [...Array(99).fill(null), "latest"]);
+});
+
+it("aborts a stalled fetch so queue drain can finish", async () => {
+    const queue = createLocalPreviewQueue();
+    const attempt = queue.enqueue(() => sendPreviewSnapshot(signal =>
+        new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))),
+        new AbortController().signal, 10));
+    await Promise.all([assert.rejects(attempt, { name: "AbortError" }), queue.drain()]);
+});
+
+it("does not retry sooner than a long server cooldown", async () => {
+    let sends = 0;
+    await assert.rejects(sendPreviewSnapshot(async () => {
+        sends++;
+        throw Object.assign(new Error("busy"), { status: 429, retryAfter: "60" });
+    }, new AbortController().signal), /busy/);
+    assert.equal(sends, 1);
 });

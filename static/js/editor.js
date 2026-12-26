@@ -1,4 +1,4 @@
-import { createLocalPreviewQueue } from './local_preview_queue.js';
+import { createLocalPreviewQueue, sendPreviewSnapshot } from './local_preview_queue.js';
 import * as API from './api.js';
 import * as UI from './ui.js';
 
@@ -14,6 +14,7 @@ let previewTimer = null;
 let previewController = null;
 let previewRevision = 0;
 let localPreviewTimer = null;
+let localPreviewRetry = null;
 let localPreviewRevision = 0;
 let articleLoadGeneration = 0;
 let articleLoadController = null;
@@ -364,6 +365,8 @@ export async function refreshMarkdownPreview({ allowDuringGitSync = false, allow
 }
 
 function cancelLocalPreviewTimer() {
+    localPreviewRetry?.abort();
+    localPreviewRetry = null;
     if (localPreviewTimer) {
         clearTimeout(localPreviewTimer);
         localPreviewTimer = null;
@@ -376,7 +379,7 @@ function resetLocalPreviewClientState() {
 
 function scheduleLocalLivePreview() {
     if (gitSyncInProgress || articleResetInProgress || !localPreviewEnabled() || !currentPath || currentPath === deletingPath) return;
-    if (localPreviewTimer) clearTimeout(localPreviewTimer);
+    cancelLocalPreviewTimer();
     localPreviewTimer = setTimeout(() => {
         localPreviewTimer = null;
         refreshLocalLivePreview().catch(() => undefined);
@@ -402,13 +405,15 @@ export async function refreshLocalLivePreview({ allowDuringArticleReset = false 
     const siteID = API.getCurrentSite();
     localPreviewClientID ??= createDraftUUID(globalThis.crypto);
     const sequence = ++localPreviewSequence;
-    const request = localPreviewQueue.enqueue(() => {
-        if (siteID !== API.getCurrentSite()) return null;
-        return API.updateLocalPreviewContent({ ...payload, client_id: localPreviewClientID }, sequence);
-    });
+    const retry = new AbortController();
+    localPreviewRetry = retry;
+    const request = localPreviewQueue.enqueue(() => sendPreviewSnapshot(signal => {
+        if (siteID !== API.getCurrentSite() || articleGeneration !== articleLoadGeneration) return null;
+        return API.updateLocalPreviewContent({ ...payload, client_id: localPreviewClientID }, sequence, signal);
+    }, retry.signal));
     try {
         const result = await request;
-        if (result === null) return null;
+        if (result === null || retry.signal.aborted || siteID !== API.getCurrentSite()) return null;
         if (
             requestPath !== currentPath ||
             articleGeneration !== articleLoadGeneration ||
@@ -419,7 +424,11 @@ export async function refreshLocalLivePreview({ allowDuringArticleReset = false 
         }
         return result;
     } catch (e) {
+        if (retry.signal.aborted || siteID !== API.getCurrentSite()) return null;
         console.error("[LocalPreview] Update failed:", e);
+        if ([429, 503].includes(e.status) || e.name === "AbortError") {
+            UI.showToast("Local Preview が未同期です。再度プレビューを開いて同期してください。", "warning");
+        }
         throw e;
     }
 }

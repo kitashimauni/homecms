@@ -40,9 +40,9 @@ function siteHeaders(siteID = currentSite) {
     return siteID ? { 'X-CMS-Site': siteID } : {};
 }
 
-async function ensureCSRFToken(forceRefresh = false) {
+async function ensureCSRFToken(forceRefresh = false, signal) {
     if (csrfToken && !forceRefresh) return csrfToken;
-    const res = await fetch('/admin/api/csrf-token');
+    const res = await fetch('/admin/api/csrf-token', { signal });
     if (!res.ok) throw new Error("Failed to fetch CSRF token");
     const data = await res.json();
     csrfToken = data.csrf_token;
@@ -58,7 +58,7 @@ function resetCSRFToken() {
 }
 
 async function fetchWithCSRF(url, options) {
-    await ensureCSRFToken();
+    await ensureCSRFToken(false, options.signal);
     const request = () => fetch(url, {
         ...options,
         headers: { ...(options.headers || {}), ...getCSRFHeaders() }
@@ -66,7 +66,7 @@ async function fetchWithCSRF(url, options) {
     let res = await request();
     if (res.status === 403) {
         resetCSRFToken();
-        await ensureCSRFToken(true);
+        await ensureCSRFToken(true, options.signal);
         res = await request();
     }
     return res;
@@ -259,7 +259,11 @@ export async function updateLocalPreviewContent(payload, revision, signal) {
         body: JSON.stringify({ ...payload, revision }),
         signal
     });
-    if (!res.ok) throw await responseError(res, "Local Live Preview update failed");
+    if (!res.ok) {
+        const error = await responseError(res, "Local Live Preview update failed");
+        error.retryAfter = res.headers?.get?.("Retry-After");
+        throw error;
+    }
     return await res.json();
 }
 

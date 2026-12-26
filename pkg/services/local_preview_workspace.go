@@ -375,6 +375,12 @@ func (m *LocalPreviewWorkspaceManager) UpdateFromClient(ctx context.Context, cli
 	}
 
 	target := SafeJoin(workspace.ContentDir, "", articlePath)
+	if err := ctx.Err(); err != nil {
+		if created {
+			_ = os.RemoveAll(filepath.Join(m.root, runtime.ID))
+		}
+		return LocalPreviewWorkspace{}, false, false, err
+	}
 	if target == "" {
 		if created {
 			_ = os.RemoveAll(filepath.Dir(workspace.ContentDir))
@@ -396,6 +402,15 @@ func (m *LocalPreviewWorkspaceManager) UpdateFromClient(ctx context.Context, cli
 			}
 			return LocalPreviewWorkspace{}, false, false, err
 		}
+	}
+	// An editor may have timed out during metadata invalidation. Once the
+	// atomic write starts, keep the site writer and lifecycle gate through
+	// publication so a concurrent delete or cleanup cannot overtake it.
+	if err := ctx.Err(); err != nil {
+		if created {
+			_ = os.RemoveAll(filepath.Join(m.root, runtime.ID))
+		}
+		return LocalPreviewWorkspace{}, false, false, err
 	}
 	if err := writeLocalPreviewFileAtomic(target, content); err != nil {
 		if created {

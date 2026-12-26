@@ -17,6 +17,7 @@ const {
     isGitSyncInProgress,
     loadFile,
     prepareForGitSync,
+    prepareLocalLivePreviewStop,
     refreshLocalLivePreview,
     resetChanges,
     runGitMutation,
@@ -172,7 +173,7 @@ describe("Local Preview destructive operations", () => {
             if (requestURL.includes("/admin/api/preview/local") && options.method === "POST") {
                 const localPreviewPath = JSON.parse(options.body || "{}").path;
                 const responseOverride = localPreviewResponses.get(localPreviewPath);
-                if (responseOverride) return responseOverride();
+                if (responseOverride) return responseOverride(options);
                 if (previewFailure === "network") {
                     throw new Error("preview network failed");
                 }
@@ -325,6 +326,50 @@ describe("Local Preview destructive operations", () => {
         });
         return { promise, resolve, reject };
     }
+
+    it("retries only the final snapshot on 429 and 503 without another keystroke", async () => {
+        const snapshots = [];
+        const localPreviewResponses = new Map([["one.md", options => {
+            assert.ok(options.signal);
+            snapshots.push(JSON.parse(options.body));
+            const status = [429, 503, 200][snapshots.length - 1];
+            return { ok: status === 200, status, headers: new Headers({ "Retry-After": "0" }), json: async () => ({ status }) };
+        }]]);
+        const harness = createArticleSwitchHarness({ localPreviewResponses });
+        try {
+            await loadFile("one.md");
+            harness.editor.value = "final";
+            assert.equal((await refreshLocalLivePreview()).status, 200);
+            assert.equal(snapshots.length, 3);
+            assert.equal(snapshots[0].body, "final");
+            assert.deepEqual(snapshots[0], snapshots[2]);
+        } finally {
+            harness.restore();
+        }
+    });
+
+    it("Stop cancels a Retry-After wait before draining the queue", async () => {
+        let sends = 0;
+        const waiting = deferred();
+        const localPreviewResponses = new Map([["one.md", () => {
+            sends++;
+            return {
+                ok: false, status: 429, json: async () => ({}),
+                headers: { get() { waiting.resolve(); return "5"; } },
+            };
+        }]]);
+        const harness = createArticleSwitchHarness({ localPreviewResponses });
+        try {
+            await loadFile("one.md");
+            const update = refreshLocalLivePreview();
+            await waiting.promise;
+            await prepareLocalLivePreviewStop();
+            assert.equal(await update, null);
+            assert.equal(sends, 1);
+        } finally {
+            harness.restore();
+        }
+    });
 
     for (const generator of ["hugo", "eleventy"]) {
         for (const previewFailure of [503, 500, "network"]) {
