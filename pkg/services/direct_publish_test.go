@@ -209,8 +209,8 @@ func TestProductionPublishPlanRejectsChangedSnapshot(t *testing.T) {
 	ctx := context.Background()
 	article := filepath.Join(r.RepoPath, "content", "selected.md")
 	writeDraftTestFile(t, article, "confirmed")
-	paths, tree, err := ProductionPublishPlan(ctx, r, "selected.md")
-	if err != nil || len(paths) != 1 || len(tree) != 40 {
+	paths, tree, diff, err := ProductionPublishPlanDiff(ctx, r, "selected.md")
+	if err != nil || len(paths) != 1 || len(tree) != 40 || !strings.Contains(diff, "+confirmed") {
 		t.Fatalf("plan: %v %q %v", paths, tree, err)
 	}
 	head := runGitOutputForDraftTest(t, bare, "rev-parse", "main")

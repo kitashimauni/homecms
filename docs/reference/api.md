@@ -455,7 +455,7 @@ Git Sync成功後は、対象siteのLocal Live Preview processとshadow workspac
 
 ### POST /admin/api/publish/changes
 
-サイトの `publish.mode: direct` が有効な場合、`{"path":"posts/hello.md"}` を送ると、対象記事・関連画像の実際の変更ファイル一覧 `paths` と確認用Git tree SHA `tree` を返します。実際のindex、branch、working treeは変更しません。公開確認画面で表示し、次のPublishリクエストにtreeを含めます。
+サイトの `publish.mode: direct` が有効な場合、`{"path":"posts/hello.md"}` を送ると、対象記事・関連画像の実際の変更ファイル一覧 `paths` と確認用Git tree SHA `tree`、同じtreeから生成した差分 `diff` を返します。実際のindex、branch、working treeは変更しません。公開確認画面で表示し、次のPublishリクエストにtreeを含めます。
 
 ### POST /admin/api/publish
 

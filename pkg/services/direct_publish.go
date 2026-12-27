@@ -93,6 +93,8 @@ func publishProduction(ctx context.Context, runtime config.SiteRuntime, token, d
 
 	unlock := LockRepositoryOperation(runtime)
 	defer unlock()
+	ctx, cancelGit := context.WithTimeout(ctx, config.GitNetworkTimeout+config.GitCommandTimeout)
+	defer cancelGit()
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
@@ -281,34 +283,50 @@ func ProductionPublishChanges(ctx context.Context, runtime config.SiteRuntime, a
 // ProductionPublishPlan binds the displayed file list to an immutable Git tree.
 // Any subsequent changes to the selected snapshot require fresh confirmation.
 func ProductionPublishPlan(ctx context.Context, runtime config.SiteRuntime, articlePath string) ([]string, string, error) {
+    paths, tree, _, err := ProductionPublishPlanDiff(ctx, runtime, articlePath)
+    return paths, tree, err
+}
+
+// ProductionPublishPlanDiff obtains the diff and tree under the same lock.
+// The diff is computed from Git objects, not a separate read of live files.
+func ProductionPublishPlanDiff(ctx context.Context, runtime config.SiteRuntime, articlePath string) ([]string, string, string, error) {
     unlock := LockRepositoryOperation(runtime)
     defer unlock()
+    ctx, cancel := context.WithTimeout(ctx, config.GitCommandTimeout)
+    defer cancel()
     article, err := normalizeDraftArticlePath(runtime, articlePath)
     if err != nil {
-        return nil, "", err
+        return nil, "", "", err
     }
     base, err := productionBaseCommit(ctx, runtime)
     if err != nil || !productionCheckedOut(ctx, runtime.RepoPath, "refs/heads/"+runtime.GitBranch, base) {
-        return nil, "", ErrProductionPublishConflict
+        return nil, "", "", ErrProductionPublishConflict
     }
     paths, err := productionPublishPathsLocked(runtime, article)
     if err != nil {
-        return nil, "", err
+        return nil, "", "", err
     }
     if len(paths) == 0 {
         tree, err := runGitCommand(ctx, runtime.RepoPath, nil, "rev-parse", base+"^{tree}")
-        return []string{}, strings.TrimSpace(tree), err
+        return []string{}, strings.TrimSpace(tree), "", err
     }
     paths, err = validateDraftPaths(runtime.RepoPath, paths)
     if err != nil {
-        return nil, "", err
+        return nil, "", "", err
     }
     tree, err := productionTree(ctx, runtime.RepoPath, base, paths)
     if err != nil {
-        return nil, "", err
+        return nil, "", "", err
     }
     changes, err := productionTreeChanges(ctx, runtime.RepoPath, base, tree, paths)
-    return changes, tree, err
+    if err != nil {
+        return nil, "", "", err
+    }
+    diff, err := runGitCommand(ctx, runtime.RepoPath, nil, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", base, tree)
+    if err != nil {
+        return nil, "", "", err
+    }
+    return changes, tree, diff, nil
 }
 
 func matchesProductionTree(tree string, expected []string) bool {

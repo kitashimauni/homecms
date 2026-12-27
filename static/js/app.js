@@ -1184,17 +1184,12 @@ async function runPublish(path, draftID, deleted = false) {
             && branch === cmsConfig?._cms?.publish?.branch
             && (deleted || (!Editor.hasUnsavedChanges() && JSON.stringify(payload) === JSON.stringify(Editor.getPayload())
                 && options.deploymentStatus === deploymentState?.status && options.previewCommit === deploymentState?.commit_sha));
-        const diff = await API.getDiff(payload, siteID);
-        if (!isCurrent()) return;
-        if (!unchanged() || diff.type === 'unsaved' || typeof diff.diff !== 'string') {
-            UI.showToast("差分を確認できませんでした。内容を確認して再試行してください。", "warning");
-            return;
-        }
         const direct = method === 'direct';
         const plan = direct ? await API.getPublishChanges(path, siteID) : undefined;
         options.expectedTree = plan?.tree;
+        const diff = direct ? { diff: plan.diff, type: 'saved' } : await API.getDiff(payload, siteID);
         if (!isCurrent()) return;
-        if (!unchanged()) {
+        if (!unchanged() || diff.type === "unsaved" || typeof diff.diff !== "string") {
             UI.showToast("確認中に公開内容が変わりました。再度差分を確認してください。", "warning");
             return;
         }

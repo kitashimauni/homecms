@@ -248,7 +248,7 @@ func PublishChanges(c *gin.Context) {
 		ErrorBadRequest(c, "Invalid article path")
 		return
 	}
-	paths, tree, err := services.ProductionPublishPlan(c.Request.Context(), runtime, req.Path)
+	paths, tree, diff, err := services.ProductionPublishPlanDiff(c.Request.Context(), runtime, req.Path)
 	if err != nil {
 		handlePublishError(c, err)
 		return
@@ -256,7 +256,7 @@ func PublishChanges(c *gin.Context) {
 	if paths == nil {
 		paths = []string{}
 	}
-	c.JSON(http.StatusOK, gin.H{"paths": paths, "tree": tree})
+	c.JSON(http.StatusOK, gin.H{"paths": paths, "tree": tree, "diff": diff})
 }
 
 func deploymentRuntimeAndToken(c *gin.Context) (config.SiteRuntime, string, bool) {

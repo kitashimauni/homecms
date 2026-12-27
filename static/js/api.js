@@ -231,10 +231,10 @@ export async function getPublishChanges(path, siteID = currentSite) {
     });
     if (!res.ok) throw await responseError(res, "公開対象ファイルを確認できませんでした。");
     const data = await res.json();
-    if (!Array.isArray(data?.paths) || !data.paths.every(file => typeof file === "string" && file.length) || !/^[0-9a-f]{40}$/.test(data.tree ?? "")) {
+    if (!Array.isArray(data?.paths) || !data.paths.every(file => typeof file === "string" && file.length) || !/^[0-9a-f]{40}$/.test(data.tree ?? "") || typeof data.diff !== "string") {
         throw new Error("公開対象ファイルの一覧が不正です。");
     }
-    return { paths: data.paths, tree: data.tree };
+    return { paths: data.paths, tree: data.tree, diff: data.diff };
 }
 
 export async function runPublish(path, draftID, siteID = currentSite, mode = 'preview', { method, branch, previewCommit, deleted, expectedTree } = {}) {

@@ -40,7 +40,7 @@ export function publishConfirmationMessage({
         !reviewed && deploymentEnabled && `Deployment Preview は${publishStatusLabel(deploymentStatus)}です。`,
         paths && `変更ファイル（${paths.length} 件）`,
         paths?.map(file => "・" + JSON.stringify(file)).join("\n"),
-        paths ? '記事の差分（ローカル HEAD との比較）' : '対象には関連メディアの変更も含まれます。以下の差分はローカル HEAD に対する記事のみです。',
+        paths ? '公開対象の差分（ローカル HEAD との比較）' : '対象には関連メディアの変更も含まれます。以下の差分はローカル HEAD に対する記事のみです。',
     ].filter(Boolean).join("\n");
 }
 
@@ -69,7 +69,7 @@ export function publishDialog({ title, message, diff, action, url }) {
     if (diff !== undefined) {
         const changes = document.createElement("pre");
         changes.style.cssText = "max-height:40vh;overflow:auto;white-space:pre-wrap";
-        changes.textContent = diff || '記事の差分はありません。';
+        changes.textContent = diff || '差分はありません。';
         dialog.append(changes);
     }
     if (url) {

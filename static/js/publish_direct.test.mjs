@@ -89,7 +89,7 @@ it("checks the direct file list in the selected site and rejects incomplete plan
     globalThis.window = { localStorage: { getItem: () => "" }, location: { origin: "https://cms.test" } };
     const api = await import("./api.js?changes");
     const tree = "a".repeat(40);
-    let result = { paths: ["content/a.md", "img/photo.jpg"], tree };
+    let result = { paths: ["content/a.md", "img/photo.jpg"], tree, diff: "diff --git ..." };
     globalThis.fetch = async (url, options) => {
         if (url.endsWith("csrf-token")) return { ok: true, json: async () => ({ csrf_token: "token" }) };
         assert.equal(url, "/admin/api/publish/changes?site=blog");
@@ -100,7 +100,7 @@ it("checks the direct file list in the selected site and rejects incomplete plan
         return { ok: !!result, status: result ? 200 : 409, json: async () => result };
     };
     assert.deepEqual(await api.getPublishChanges("a.md", "blog"), result);
-    result = { paths: [], tree };
+    result = { paths: [], tree, diff: "diff --git ..." };
     assert.deepEqual(await api.getPublishChanges("a.md", "blog"), result);
     result = { paths: [null] };
     await assert.rejects(api.getPublishChanges("a.md", "blog"), /不正/);
