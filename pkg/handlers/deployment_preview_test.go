@@ -117,3 +117,22 @@ func writeDeploymentTestFile(t *testing.T, path, content string) {
 		t.Fatal(err)
 	}
 }
+
+func TestValidatePublishTargetRequiresDirectOptIn(t *testing.T) {
+	runtime := config.SiteRuntime{GitBranch: "production", PublishMode: config.PublishModeDirect}
+	if err := validatePublishTarget(runtime, config.PublishModeDirect, deploymentPreviewRequest{}); err == nil {
+		t.Fatal("old client allowed direct push without explicit confirmation")
+	}
+	if err := validatePublishTarget(runtime, config.PublishModeDirect, deploymentPreviewRequest{PublishMethod: config.PublishModeDirect, PublishBranch: "main"}); err == nil {
+		t.Fatal("wrong destination accepted")
+	}
+	if err := validatePublishTarget(runtime, config.PublishModeDirect, deploymentPreviewRequest{PublishMethod: config.PublishModeDirect, PublishBranch: "production"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := validatePublishTarget(runtime, config.PublishModePullRequest, deploymentPreviewRequest{PublishMethod: config.PublishModeDirect, PublishBranch: "production"}); err == nil {
+		t.Fatal("caller changed site's publish method")
+	}
+	if err := validatePublishTarget(runtime, config.PublishModePullRequest, deploymentPreviewRequest{}); err != nil {
+		t.Fatal("legacy PR client rejected")
+	}
+}

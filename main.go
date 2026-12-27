@@ -132,6 +132,7 @@ func SetupRouter() (*gin.Engine, error) {
 				api.GET("/snippets", handlers.GetSnippets)
 				api.POST("/sync", handlers.HandleSync)
 				api.POST("/publish", handlers.PublishDeploymentPreview)
+				api.POST("/publish/changes", handlers.PublishChanges)
 				api.GET("/media", handlers.ListMedia)
 				api.POST("/media", handlers.UploadMedia)
 				api.POST("/media/delete", handlers.DeleteMedia)

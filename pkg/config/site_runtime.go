@@ -37,6 +37,7 @@ type SiteRuntime struct {
 	GitUserName                string
 	GitBranch                  string
 	GitRemote                  string
+	PublishMode                string
 	MarkdownPreviewEnabled     bool
 	LocalPreview               LocalPreviewConfig
 	PreviewDeployment          DeploymentPreviewConfig
@@ -49,6 +50,7 @@ func NewSiteRuntime(site SiteConfig) SiteRuntime {
 		RepoPath:               site.RepoPath,
 		Generator:              site.Generator,
 		Runtime:                site.Runtime,
+		PublishMode:            normalizePublishMode(site.Publish.Mode),
 		ContentDir:             site.ContentDir,
 		ProductionContentDir:   site.ContentDir,
 		StaticDir:              site.StaticDir,
@@ -85,6 +87,7 @@ func CurrentSiteRuntime() SiteRuntime {
 		RepoPath:               RepoPath,
 		Generator:              SiteGenerator,
 		Runtime:                GeneratorRuntime,
+		PublishMode:            SitePublishMode,
 		ContentDir:             ContentDir,
 		ProductionContentDir:   ContentDir,
 		StaticDir:              StaticDir,
@@ -122,6 +125,7 @@ func (runtime SiteRuntime) SiteConfig() SiteConfig {
 		RepoPath:        runtime.RepoPath,
 		Generator:       runtime.Generator,
 		Runtime:         runtime.Runtime,
+		Publish:         SitePublishConfig{Mode: normalizePublishMode(runtime.PublishMode)},
 		ContentDir:      runtime.ContentDir,
 		StaticDir:       runtime.StaticDir,
 		PublicDir:       runtime.PublicDir,

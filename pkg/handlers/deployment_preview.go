@@ -19,6 +19,11 @@ type deploymentPreviewRequest struct {
 	Path    string `json:"path"`
 	DraftID string `json:"draft_id"`
 	Mode    string `json:"mode"`
+	PublishMethod string `json:"publish_method"`
+	PublishBranch string `json:"publish_branch"`
+	PreviewCommitSHA string `json:"preview_commit_sha"`
+	PublishTree string `json:"publish_tree"`
+	Deleted bool `json:"deleted"`
 }
 
 func UpdateDeploymentPreview(c *gin.Context) {
@@ -134,6 +139,54 @@ func PublishDeploymentPreview(c *gin.Context) {
 			mode = "preview"
 		}
 	}
+	method := config.PublishModePullRequest
+	if runtime.PublishMode == config.PublishModeDirect {
+		method = config.PublishModeDirect
+	}
+	if err := validatePublishTarget(runtime, method, req); err != nil {
+		RespondError(c, http.StatusConflict, "PUBLISH_TARGET_CHANGED", "Publish target changed; reload the site and confirm again")
+		return
+	}
+	if mode != "direct" && mode != "preview" {
+		ErrorBadRequest(c, "Invalid publish mode")
+		return
+	}
+	if req.Deleted && (method != config.PublishModeDirect || mode != "direct") {
+		ErrorBadRequest(c, "Deletion publication requires current-content direct publish")
+		return
+	}
+
+	if method == config.PublishModeDirect {
+		if len(req.PublishTree) != 40 || (mode == "preview" && len(req.PreviewCommitSHA) != 40) {
+			ErrorBadRequest(c, "Direct publish requires a confirmed snapshot")
+			return
+		}
+		var store *services.DraftPreviewStore
+		var provider services.PreviewDeploymentProvider
+		if mode == "preview" {
+			store, provider, ok = deploymentDependencies(c, runtime)
+			if !ok {
+				return
+			}
+		}
+		result, err := services.PublishProduction(c.Request.Context(), runtime, token, req.DraftID, req.Path, nil, store, provider, req.PreviewCommitSHA, req.Deleted, req.PublishTree)
+		if errors.Is(err, os.ErrNotExist) {
+			ErrorNotFound(c, "Deployment preview does not exist")
+			return
+		}
+		if err != nil {
+			handlePublishError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"status": "ok", "publish_method": method,
+			"commit_sha": result.CommitSHA, "url": result.URL,
+			"already_published": result.AlreadyPublished,
+			"local_sync_required": result.LocalSyncRequired,
+		})
+		return
+	}
+
 	var prURL string
 	var err error
 	switch mode {
@@ -162,7 +215,48 @@ func PublishDeploymentPreview(c *gin.Context) {
 		handleDeploymentError(c, "publish", err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"status": "ok", "url": prURL})
+	c.JSON(http.StatusOK, gin.H{"status": "ok", "url": prURL, "publish_method": method})
+}
+
+// The client cannot select a different destination than the registry. An
+// outdated browser that only understands PR publication must confirm the new
+// policy before a direct production push is allowed.
+func validatePublishTarget(runtime config.SiteRuntime, method string, req deploymentPreviewRequest) error {
+	if (method == config.PublishModeDirect || req.PublishMethod != "") && req.PublishMethod != method {
+		return errors.New("publish method changed")
+	}
+	if (method == config.PublishModeDirect || req.PublishBranch != "") && req.PublishBranch != runtime.GitBranch {
+		return errors.New("publish branch changed")
+	}
+	return nil
+}
+
+// PublishChanges returns the exact changed paths for direct publication,
+// without committing, pushing, or changing the real index.
+func PublishChanges(c *gin.Context) {
+	runtime, _, ok := deploymentRuntimeAndToken(c)
+	if !ok {
+		return
+	}
+	if runtime.PublishMode != config.PublishModeDirect {
+		ErrorConflict(c, "Direct publication is not configured")
+		return
+	}
+	var req deploymentPreviewRequest
+	if err := c.ShouldBindJSON(&req); err != nil || strings.ToLower(filepath.Ext(strings.TrimSpace(req.Path))) != ".md" ||
+		services.SafeJoin(runtime.RepoPath, runtime.ContentDir, req.Path) == "" {
+		ErrorBadRequest(c, "Invalid article path")
+		return
+	}
+	paths, tree, err := services.ProductionPublishPlan(c.Request.Context(), runtime, req.Path)
+	if err != nil {
+		handlePublishError(c, err)
+		return
+	}
+	if paths == nil {
+		paths = []string{}
+	}
+	c.JSON(http.StatusOK, gin.H{"paths": paths, "tree": tree})
 }
 
 func deploymentRuntimeAndToken(c *gin.Context) (config.SiteRuntime, string, bool) {
@@ -268,6 +362,10 @@ func handlePublishError(c *gin.Context, err error) {
 	errorMessage := strings.ToLower(err.Error())
 
 	switch {
+	case errors.Is(err, services.ErrProductionPublishConflict):
+		RespondError(c, http.StatusConflict, "PUBLISH_PRODUCTION_CONFLICT", "Production branch or saved content changed; use Git Sync, review the changes and try again")
+	case errors.Is(err, services.ErrProductionPublishPushRejected):
+		RespondError(c, http.StatusBadGateway, publishGitPushCode, "GitHub rejected production push; check branch protection and permissions, then use Git Sync if the remote has changed")
 	case errors.Is(err, services.ErrDraftPreviewArticleMismatch):
 		RespondError(c, http.StatusConflict, publishArticleMismatchCode, "The deployment preview article does not match the selected article")
 	case errors.Is(err, services.ErrDraftPreviewNotReady):

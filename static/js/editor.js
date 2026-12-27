@@ -628,7 +628,7 @@ export async function loadFile(path, { allowDuringGitSync = false, allowDuringAr
     }
 }
 
-function getPayload() {
+export function getPayload() {
     if (currentData?.path === currentPath && typeof currentData.raw_content === 'string' && currentData.raw_content !== '') {
         return {
             path: currentPath,
@@ -733,6 +733,7 @@ export async function deleteFile(refreshListCb) {
         }
 
         if (refreshListCb) await refreshListCb();
+        return pathToDelete;
     } catch (e) {
         if (deleted) {
             UI.showToast("Article deleted, but refreshing the editor failed: " + e.message, "warning");

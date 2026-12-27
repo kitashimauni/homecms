@@ -195,17 +195,18 @@ export async function resetArticle(path, siteID = currentSite, confirmDelete = f
     return await res.json();
 }
 
-export async function getDiff(payload) {
+export async function getDiff(payload, siteID = currentSite) {
     await ensureCSRFToken();
-    const res = await fetch(withSite('/admin/api/diff'), {
+    const res = await fetch(withSite('/admin/api/diff', siteID), {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
-            ...siteHeaders(),
+            ...siteHeaders(siteID),
             ...getCSRFHeaders()
         },
         body: JSON.stringify(payload)
     });
+    if (!res.ok) throw await responseError(res, "Diff failed");
     return await res.json();
 }
 
@@ -222,14 +223,33 @@ export async function runSync(siteID = currentSite) {
     return await res.json();
 }
 
-export async function runPublish(path, draftID, siteID = currentSite, mode = 'preview') {
+export async function getPublishChanges(path, siteID = currentSite) {
+    const res = await fetchWithCSRF(withSite('/admin/api/publish/changes', siteID), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...siteHeaders(siteID) },
+        body: JSON.stringify({ path }),
+    });
+    if (!res.ok) throw await responseError(res, "公開対象ファイルを確認できませんでした。");
+    const data = await res.json();
+    if (!Array.isArray(data?.paths) || !data.paths.every(file => typeof file === "string" && file.length) || !/^[0-9a-f]{40}$/.test(data.tree ?? "")) {
+        throw new Error("公開対象ファイルの一覧が不正です。");
+    }
+    return { paths: data.paths, tree: data.tree };
+}
+
+export async function runPublish(path, draftID, siteID = currentSite, mode = 'preview', { method, branch, previewCommit, deleted, expectedTree } = {}) {
     const res = await fetchWithCSRF(withSite('/admin/api/publish', siteID), {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
             ...siteHeaders(siteID)
         },
-        body: JSON.stringify({ path, draft_id: draftID, mode })
+        body: JSON.stringify({
+            path, draft_id: draftID, mode, publish_method: method, publish_branch: branch,
+            preview_commit_sha: mode === 'preview' ? previewCommit : undefined,
+            deleted: deleted || undefined,
+            publish_tree: expectedTree,
+        })
     });
     if (!res.ok) throw await responseError(res, "Publish failed");
     return await res.json();

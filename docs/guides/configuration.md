@@ -200,6 +200,8 @@ sites:
     content_dir: src
     static_dir: public-assets
     public_dir: _site
+    publish:
+      mode: pull_request
     preview:
       local_preview:
         enabled: false
@@ -211,7 +213,13 @@ Site Registryを設定すると、管理画面のサイドバーにサイトセ�
 
 HTTP APIでは、`?site=<site_id>`または`X-CMS-Site: <site_id>`で対象サイトを指定できます。未指定の場合は`default_site`が使われます。
 
-Site Registryは起動時にstrict validationされます。未知のキー、重複した`id`、`id`または`repo_path`の欠落、未対応の`generator`/`runtime`、リポジトリ外を指す`content_dir`・`static_dir`・`public_dir`・media directoryは起動エラーになります。環境変数だけで構成するlegacyのsingle-site設定では、従来のdefault補正と互換性を維持します。
+Site Registryは起動時にstrict validationされます。未知のキー、重複した`id`、`id`または`repo_path`の欠落、未対応の`generator`/`runtime`/`publish.mode`、リポジトリ外を指す`content_dir`・`static_dir`・`public_dir`・media directoryは起動エラーになります。環境変数だけで構成するlegacyのsingle-site設定では、従来のdefault補正と互換性を維持します。
+
+#### 公開方法をサイトごとに選ぶ
+
+`sites[].publish.mode` を省略すると従来どおり `pull_request` になり、Publish で PR を作成します。環境変数だけで運用するサイトもこの方式です。直接公開する場合だけ、Site Registry の対象サイトで `publish.mode` を `direct` に変更して CMS を再起動してください。[移行手順](migrating-to-homecms.md#公開方法の変更)も参照してください。
+
+`runtime: direct` はジェネレーターの起動方法です。公開 API の `mode=direct` は現在の編集内容を公開元として選びます。いずれも本番ブランチへの直接 push を許可する設定ではありません。
 
 ### サイト内CMS設定
 
@@ -262,7 +270,7 @@ CMSは設定読み込み時に、collection名・folder・path変数・`preview.
 
 Issue #32ではPhase 1/2でLocal Live Previewの設定・hostname routing・Hugo process/proxy/LiveReload基盤まで実装済みです。Phase 3 (#35)では未保存editor入力をephemeral shadow content workspaceへ約250msで反映し、generator watcherへつなぎます。Local Preview update自体はproduction working tree/Git index/refを書き換えず、content配下のmedia upload/deleteもactive workspaceへ同期します。Phase 4ではsite runtimeの状態表示と操作を追加し、Issue #38でCMS内の埋め込みpreviewを主導線、新規タブをfallbackとするUIへ整理しています。Issue #40ではLocal Preview有効siteの`Edit` / `Preview` / `Split`をLocal Live Preview中心に統合しています。Issue #42では記事選択直後の初回表示を追加し、Issue #44では`PreviewURLResolver`を通じてHugo自身のURL解決結果をiframeと新規タブへ直接表示するようにしています。Issue #46ではEleventyの`--serve`、project-root overlay、`--to=json` metadata URL解決を同じ導線へ追加し、Issue #48ではEleventy Programmatic APIの実際のUserConfig形に合わせたhook登録と実Eleventy統合テストを追加しています。Issue #50ではcleanなproduction outputからの実サイト相当fixtureで、config.dir・collection glob・passthrough・plugin生成物とproduction output不変を検証しています。Issue #58ではbrowser tab ownership、lease、heartbeat、stale reclaimを廃止し、Local Previewをsite-scoped runtimeへ統一しています。Issue #99ではPreview headerに状態を常時表示しつつ、runtime操作とdiagnostic情報を折りたたみパネルへまとめ、failed遷移時に詳細を自動展開するようにしています。Issue #100ではviewのレイアウトとPreview方式を分離し、`Preview` / `Split`の状態を維持したままLocal PreviewとMarkdown Previewを切り替えられるようにしています。
 
-Issue #60ではEleventyの重複updateを抑制し、同一contentのserver no-op、watcher再通知、metadata診断を追加しています。Issue #64では記事削除とmedia/resource同期にもmetadata invalidationと削除時のparent directory recoveryを適用しています。Issue #68では既知記事のlast-known metadataをbuild中もstaleとして返し、Eleventy記事切替をcached URLへ先に遷移してからfresh URLへ収束する方式にしています。Issue #82では記事削除・media upload/deleteのproduction mutationとLocal Preview同期を分離し、Preview障害時も本番変更を成功させ、`local_preview_sync: false`で再試行不要のdegraded状態を返します。同期失敗時はworkspaceを再構築対象として記録し、次回Preview accessまたはsupervisor recoveryでproduction treeへ収束させます。Issue #101ではfront matterが不変の既知記事の本文変更だけEleventy watchのincremental buildを使い、template処理・passthrough copy・metadata map更新を変更分に限定します。front matter変更、記事の追加・削除、layout・data・config変更はfull buildへ切り替えます。Issue #108ではPublishをDeployment Previewパネルに依存しないヘッダー操作として常時表示し、readyなプレビューがある場合は確認済みcommitから、無効・更新中・失敗・古い状態では現在の編集内容からdraft PRを作成します。Issue #110ではGit Syncをremote fetchとlocal dirty変更のreconcileに変更し、merge済みの同一変更だけをcleanに収束させ、未Publish変更を保持し、競合時は明示的なConflictとして通知します。Issue #122ではEleventy watch recoveryを上限付きbackoffとgeneration/stalled期限で有限化し、build開始・成功・失敗・ハングを区別して`degraded`理由と診断情報を`/__homecms_ready`・`/__homecms_metadata`へ公開します。連続invalidationで再通知予定や全体期限を延長せず、複数pending変更では1件でもfull build対象があればfull buildへ切り替えます。full build前のEleventy globキャッシュ再走査と削除時の再ビルド補完により、追加・削除・複数path・asset変更の収束を維持します。
+Issue #60ではEleventyの重複updateを抑制し、同一contentのserver no-op、watcher再通知、metadata診断を追加しています。Issue #64では記事削除とmedia/resource同期にもmetadata invalidationと削除時のparent directory recoveryを適用しています。Issue #68では既知記事のlast-known metadataをbuild中もstaleとして返し、Eleventy記事切替をcached URLへ先に遷移してからfresh URLへ収束する方式にしています。Issue #82では記事削除・media upload/deleteのproduction mutationとLocal Preview同期を分離し、Preview障害時も本番変更を成功させ、`local_preview_sync: false`で再試行不要のdegraded状態を返します。同期失敗時はworkspaceを再構築対象として記録し、次回Preview accessまたはsupervisor recoveryでproduction treeへ収束させます。Issue #101ではfront matterが不変の既知記事の本文変更だけEleventy watchのincremental buildを使い、template処理・passthrough copy・metadata map更新を変更分に限定します。front matter変更、記事の追加・削除、layout・data・config変更はfull buildへ切り替えます。Issue #108ではPublishをDeployment Previewパネルに依存しないヘッダー操作として常時表示し、readyなプレビューがある場合は確認済みcommitから、無効・更新中・失敗・古い状態では現在の編集内容から公開します。公開方法はサイトの `publish.mode` に従います。Issue #110ではGit Syncをremote fetchとlocal dirty変更のreconcileに変更し、merge済みの同一変更だけをcleanに収束させ、未Publish変更を保持し、競合時は明示的なConflictとして通知します。Issue #122ではEleventy watch recoveryを上限付きbackoffとgeneration/stalled期限で有限化し、build開始・成功・失敗・ハングを区別して`degraded`理由と診断情報を`/__homecms_ready`・`/__homecms_metadata`へ公開します。連続invalidationで再通知予定や全体期限を延長せず、複数pending変更では1件でもfull build対象があればfull buildへ切り替えます。full build前のEleventy globキャッシュ再走査と削除時の再ビルド補完により、追加・削除・複数path・asset変更の収束を維持します。
 
 Site Registryでサイトごとに設定します。
 
@@ -335,6 +343,7 @@ PREVIEW_STATE_DIR=./data/preview-deployments
 | `static_dir` | いいえ | 静的ファイルのルート。デフォルト`static` |
 | `public_dir` | いいえ | build出力先。デフォルト`public` |
 | `preview.markdown.enabled` | いいえ | 安全な本文プレビュー。デフォルト`true` |
+| `publish.mode` | いいえ | `pull_request`（既定）または `direct`（本番ブランチに直接 push） |
 | `preview.local_preview.enabled` | いいえ | Local Live Preview。省略時は`LOCAL_LIVE_PREVIEW_ENABLED` |
 | `preview.local_preview.always_on` | いいえ | generatorを起動時から常駐監視。デフォルト`false`。`enabled: false`が優先 |
 | `preview.local_preview.refresh.times` | いいえ | `HH:MM`形式のdaily refresh時刻配列。重複不可 |

@@ -107,6 +107,20 @@ func previewImageURL(runtime config.SiteRuntime, articlePath, rawURL string) (st
 }
 
 func previewImageTarget(runtime config.SiteRuntime, articlePath, rawURL string) (string, string, bool) {
+	repoPath, externalURL, ok := previewImageTargetPath(runtime, articlePath, rawURL)
+	if !ok || externalURL != "" {
+		return repoPath, externalURL, ok
+	}
+	fullPath := SafeJoin(runtime.RepoPath, "", repoPath)
+	info, err := os.Stat(fullPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", "", false
+	}
+	return repoPath, "", true
+}
+
+// Resolve a validated media reference even if it has been deleted locally.
+func previewImageTargetPath(runtime config.SiteRuntime, articlePath, rawURL string) (string, string, bool) {
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return "", "", false
@@ -133,11 +147,6 @@ func previewImageTarget(runtime config.SiteRuntime, articlePath, rawURL string) 
 		repoPath = filepath.ToSlash(filepath.Join(filepath.Dir(articleRepoPath), filepath.FromSlash(decodedPath)))
 	}
 	if !ValidateMediaRepoPathForRuntime(runtime, repoPath) {
-		return "", "", false
-	}
-	fullPath := SafeJoin(runtime.RepoPath, "", repoPath)
-	info, err := os.Stat(fullPath)
-	if err != nil || !info.Mode().IsRegular() {
 		return "", "", false
 	}
 	return repoPath, "", true

@@ -4,6 +4,9 @@ import * as Editor from './editor.js';
 import {
     getPublishMode,
     publishConfirmationMessage,
+    publishDialog,
+    publishMethod,
+    publishResultMessage,
     publishStatusLabel,
 } from './publish.js';
 import { createSiteRequestTracker } from './site_request.js';
@@ -90,8 +93,9 @@ function updatePublishButtonAvailability() {
         : deploymentEnabled
             ? `Deployment Previewは${publishStatusLabel(deploymentState?.status)}です。現在の編集内容からPublish`
             : '現在の編集内容からPublish';
-    button.title = label;
-    button.setAttribute('aria-label', label);
+    const operation = publishMethod(cmsConfig) === 'direct' ? '直接 push' : 'PR 作成';
+    button.title = `${label}（${operation}）`;
+    button.setAttribute('aria-label', button.title);
 }
 
 init();
@@ -131,8 +135,13 @@ async function init() {
     };
     window.createNewFile = () => Editor.createNewFile(refreshFileList);
     window.deleteFile = async () => {
-        await Editor.deleteFile(refreshFileList);
+        const siteID = API.getCurrentSite();
+        const generation = siteRequestTracker.generation;
+        const path = await Editor.deleteFile(refreshFileList);
         updatePublishButtonAvailability();
+        if (path && isCurrentSiteContext(siteID, generation) && publishMethod(cmsConfig) === 'direct' && !Editor.getCurrentPath()) {
+            await runPublish(path, Editor.getOrCreateDraftID(siteID, path), true);
+        }
     };
     window.insertImage = () => {
         const currentPath = Editor.getCurrentPath();
@@ -1132,13 +1141,12 @@ async function runSync() {
     }
 }
 
-async function runPublish(path, draftID) {
+async function runPublish(path, draftID, deleted = false) {
     const siteID = API.getCurrentSite();
     const siteGeneration = siteRequestTracker.generation;
     const isCurrent = () => (
         isCurrentSiteContext(siteID, siteGeneration) &&
-        path === Editor.getCurrentPath() &&
-        draftID === Editor.getDraftID()
+        (deleted ? !Editor.getCurrentPath() : path === Editor.getCurrentPath() && draftID === Editor.getDraftID())
     );
     if (publishInProgress) {
         UI.showToast("Publish is already running", "warning");
@@ -1148,37 +1156,70 @@ async function runPublish(path, draftID) {
         UI.showToast("No file selected", "warning");
         return;
     }
-    const mode = getPublishMode({
-        deploymentEnabled,
-        deploymentStatus: deploymentState?.status,
-    });
-    if (!confirm(publishConfirmationMessage({
-        deploymentEnabled,
-        deploymentStatus: deploymentState?.status,
-    }))) return;
     publishInProgress = true;
 
     const btn = document.getElementById('publish-btn');
     let originalText = "";
     if (btn) {
         originalText = btn.innerHTML;
-        btn.textContent = "PRを作成中…";
+        btn.textContent = "差分を確認中…";
         btn.disabled = true;
     }
 
     try {
-        await Editor.flushPendingSave();
+        if (!deleted) await Editor.flushPendingSave();
         if (!isCurrent()) return;
-        const data = await Editor.runGitMutation(() => API.runPublish(path, draftID, siteID, mode));
+        const method = publishMethod(cmsConfig);
+        const branch = cmsConfig?._cms?.publish?.branch;
+        if (deleted && method !== 'direct') return;
+        const options = {
+            siteID, path, method, branch, deleted,
+            deploymentEnabled: !deleted && deploymentEnabled,
+            deploymentStatus: deploymentState?.status,
+            previewCommit: deploymentState?.commit_sha,
+        };
+        const mode = getPublishMode(options);
+        const payload = deleted ? { path, content: "" } : Editor.getPayload();
+        const unchanged = () => isCurrent() && method === publishMethod(cmsConfig)
+            && branch === cmsConfig?._cms?.publish?.branch
+            && (deleted || (!Editor.hasUnsavedChanges() && JSON.stringify(payload) === JSON.stringify(Editor.getPayload())
+                && options.deploymentStatus === deploymentState?.status && options.previewCommit === deploymentState?.commit_sha));
+        const diff = await API.getDiff(payload, siteID);
         if (!isCurrent()) return;
-        if (data.status === 'ok') {
-            UI.showToast("PRを作成しました", "success");
-            const url = UI.safeExternalURL(data.url);
-            if (url) window.open(url, '_blank', 'noopener');
-            await refreshFileList(siteID, null, siteGeneration);
-        } else {
-            UI.showToast("Publish Error: " + data.log, "error");
+        if (!unchanged() || diff.type === 'unsaved' || typeof diff.diff !== 'string') {
+            UI.showToast("差分を確認できませんでした。内容を確認して再試行してください。", "warning");
+            return;
         }
+        const direct = method === 'direct';
+        const plan = direct ? await API.getPublishChanges(path, siteID) : undefined;
+        options.expectedTree = plan?.tree;
+        if (!isCurrent()) return;
+        if (!unchanged()) {
+            UI.showToast("確認中に公開内容が変わりました。再度差分を確認してください。", "warning");
+            return;
+        }
+        const accepted = await publishDialog({
+            title: deleted ? '削除を本番にも反映しますか？' : '公開内容の確認',
+            message: publishConfirmationMessage({ ...options, paths: plan?.paths }),
+            diff: diff.diff,
+            action: direct ? (deleted ? '本番から削除する' : '本番に直接 push') : 'PR を作成',
+        });
+        if (!accepted || !isCurrent()) return;
+        if (!unchanged()) {
+            UI.showToast("確認中に公開内容が変わりました。再度差分を確認してください。", "warning");
+            return;
+        }
+        if (btn) btn.textContent = direct ? "本番に push 中…" : "PR を作成中…";
+        const data = await Editor.runGitMutation(() => API.runPublish(path, draftID, siteID, mode, options));
+        if (data.status !== 'ok') throw new Error("公開結果を確認できませんでした。");
+        const url = UI.safeExternalURL(data.url);
+        if (!direct && url) window.open(url, '_blank', 'noopener');
+        if (isCurrent()) await refreshFileList(siteID, null, siteGeneration);
+        await publishDialog({
+            title: `${siteID}・${path} — ${data.local_sync_required ? '要同期' : 'Git 反映結果'}`,
+            message: publishResultMessage(data),
+            url,
+        });
     } catch (e) {
         if (!isCurrent()) return;
         const details = [

@@ -583,6 +583,10 @@ func GetConfig(c *gin.Context) {
 		"site_id":           runtime.ID,
 		"config_source":     configSource,
 		"warnings":          warnings,
+		"publish": gin.H{
+			"mode": runtime.PublishMode,
+			"branch": runtime.GitBranch,
+		},
 		"markdown_preview": gin.H{
 			"enabled": runtime.MarkdownPreviewEnabled,
 		},

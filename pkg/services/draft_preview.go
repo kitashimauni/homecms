@@ -273,7 +273,7 @@ func draftPreviewMatchesWorkingTreeLocked(ctx context.Context, runtime config.Si
 	if _, err := runGitCommand(commandContext, runtime.RepoPath, env, "read-tree", state.CommitSHA); err != nil {
 		return false, fmt.Errorf("initialize verification Git index: %w", err)
 	}
-	addArgs := append([]string{"add", "-A", "--"}, validatedPaths...)
+	addArgs := append([]string{"--literal-pathspecs", "add", "-A", "--"}, validatedPaths...)
 	if _, err := runGitCommand(commandContext, runtime.RepoPath, env, addArgs...); err != nil {
 		return false, fmt.Errorf("stage verification paths: %w", err)
 	}
@@ -289,6 +289,12 @@ func draftPreviewMatchesWorkingTreeLocked(ctx context.Context, runtime config.Si
 }
 
 func commitAndPushDraftPreview(ctx context.Context, runtime config.SiteRuntime, token, draftID string, paths []string, push gitPushFunc) (string, string, error) {
+	unlock := LockRepositoryOperation(runtime)
+	defer unlock()
+	return commitAndPushDraftPreviewLocked(ctx, runtime, token, draftID, paths, push)
+}
+
+func commitAndPushDraftPreviewLocked(ctx context.Context, runtime config.SiteRuntime, token, draftID string, paths []string, push gitPushFunc) (string, string, error) {
 	commandContext, cancel := context.WithTimeout(ctx, config.GitCommandTimeout)
 	defer cancel()
 	ctx = commandContext
@@ -306,9 +312,6 @@ func commitAndPushDraftPreview(ctx context.Context, runtime config.SiteRuntime, 
 	if err := validatePreviewBranch(branch); err != nil {
 		return "", "", err
 	}
-
-	unlock := LockRepositoryOperation(runtime)
-	defer unlock()
 
 	index, err := os.CreateTemp("", "homecms-draft-index-*")
 	if err != nil {
@@ -336,7 +339,7 @@ func commitAndPushDraftPreview(ctx context.Context, runtime config.SiteRuntime, 
 	if _, err := runGitCommand(ctx, runtime.RepoPath, env, "read-tree", baseCommit); err != nil {
 		return "", "", fmt.Errorf("initialize draft Git index: %w", err)
 	}
-	addArgs := []string{"add", "-A", "--"}
+	addArgs := []string{"--literal-pathspecs", "add", "-A", "--"}
 	addArgs = append(addArgs, validatedPaths...)
 	if output, err := runGitCommand(ctx, runtime.RepoPath, env, addArgs...); err != nil {
 		return "", "", fmt.Errorf("stage draft paths: %w: %s", err, strings.TrimSpace(output))
@@ -421,12 +424,15 @@ func updateDraftPreview(ctx context.Context, runtime config.SiteRuntime, token, 
 	if err != nil {
 		return DraftPreviewState{}, err
 	}
-	validatedPaths, err := validateDraftPaths(runtime.RepoPath, paths)
-	if err != nil {
-		return DraftPreviewState{}, err
-	}
-	if validatedPaths[0] != draftArticleRepoPath(runtime, articlePath) {
-		return DraftPreviewState{}, fmt.Errorf("draft paths do not match article path")
+	var validatedPaths []string
+	if runtime.PublishMode != config.PublishModeDirect {
+		validatedPaths, err = validateDraftPaths(runtime.RepoPath, paths)
+		if err != nil {
+			return DraftPreviewState{}, err
+		}
+		if validatedPaths[0] != draftArticleRepoPath(runtime, articlePath) {
+			return DraftPreviewState{}, fmt.Errorf("draft paths do not match article path")
+		}
 	}
 	unlockOperation := lockDraftPreviewOperation(runtime.ID, draftID)
 	defer unlockOperation()
@@ -440,7 +446,17 @@ func updateDraftPreview(ctx context.Context, runtime config.SiteRuntime, token, 
 	} else if !errors.Is(getErr, os.ErrNotExist) {
 		return DraftPreviewState{}, getErr
 	}
-	branch, commitSHA, err := commitAndPushDraftPreview(ctx, runtime, token, draftID, validatedPaths, push)
+	var branch, commitSHA string
+	if runtime.PublishMode == config.PublishModeDirect {
+		unlock := LockRepositoryOperation(runtime)
+		validatedPaths, err = productionPublishPathsLocked(runtime, articlePath)
+		if err == nil {
+			branch, commitSHA, err = commitAndPushDraftPreviewLocked(ctx, runtime, token, draftID, validatedPaths, push)
+		}
+		unlock()
+	} else {
+		branch, commitSHA, err = commitAndPushDraftPreview(ctx, runtime, token, draftID, validatedPaths, push)
+	}
 	if err != nil {
 		return DraftPreviewState{}, err
 	}

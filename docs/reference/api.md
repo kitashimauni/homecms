@@ -453,13 +453,17 @@ provider deploymentとremote draft branchをcleanupします。失敗時は再�
 
 Git Sync成功後は、対象siteのLocal Live Preview processとshadow workspaceを既存のcleanup gateで停止・detachします。通常siteは次回Preview利用時に、更新後のproduction repository treeからlazy startします。`always_on: true`のsiteは手動停止を解除し、更新後のproduction repository treeからbackground supervisorが再度prewarmします。`local_preview_reset`が`false`の場合もGit Sync自体は成功しており、`local_preview_reset_error`とserver logでPreview側の失敗を確認できます。
 
+### POST /admin/api/publish/changes
+
+サイトの `publish.mode: direct` が有効な場合、`{"path":"posts/hello.md"}` を送ると、対象記事・関連画像の実際の変更ファイル一覧 `paths` と確認用Git tree SHA `tree` を返します。実際のindex、branch、working treeは変更しません。公開確認画面で表示し、次のPublishリクエストにtreeを含めます。
+
 ### POST /admin/api/publish
 
-`mode`に応じてPublishします。`preview`はreadyになったdraft branchからproduction branchへのPull Requestを作成し、production branchへ直接pushしません。`direct`は現在保存されているworking treeの内容をdraft branchへcommit・pushしてPull Requestを作成します。UIはpreviewがstaleまたはreadyでない場合にdirectを選択します。どちらのmodeでもproduction branchへは直接pushしません。
+サイトの `publish.mode` が公開先を決めます。既定の `pull_request` では従来通りPRを作成し、明示設定した `direct` のみproduction branchへの通常pushを行います。requestの `mode` は公開する内容を選び、`preview` は確認済みのreadyなdeployment、`direct` は現在保存済みのworking treeです。
 
-`preview`ではrequestの`path`がpreview stateへ保存されたarticle pathと一致する必要があります。異なる場合や、working tree・remote branch・PR headがpreview済みcommitと一致しない場合はHTTP 409を返します。`direct`ではPublish開始前にUIが保留中の保存を完了し、現在のworking treeを対象にします。
+直接pushの場合、`publish_method: "direct"` と `publish_branch`（サイト設定のproduction branch）、確認用 `publish_tree`、previewの場合は `preview_commit_sha` が必須です。保存内容・確認済みSHA・production branchに変更があれば409で拒否し、force pushは行いません。記事削除後の公開には明示的に `deleted: true` と `mode: "direct"` が必要です。成功時は `publish_method`、`commit_sha`、`url`、`already_published`、`local_sync_required` を返します。最後の値がtrueの場合はremoteへのpushは成功しているため、再pushせずローカルのGit状態を確認してください。
 
-draft branchの更新では、push直前に観測したremote branchのSHAを`--force-with-lease`の期待値として使用します。remote branchが存在しない場合は「存在しないこと」をlease条件にして再作成し、localに残った古いdraft refをremoteの期待値には使用しません。remote branchの観測に失敗した場合はpushせず、Publishを失敗させます。
+PRを作成する際のdraft branchの更新では、push直前に観測したremote branchのSHAを`--force-with-lease`の期待値として使用します。remote branchが存在しない場合は「存在しないこと」をlease条件にして再作成し、localに残った古いdraft refをremoteの期待値には使用しません。remote branchの観測に失敗した場合はpushせず、Publishを失敗させます。
 
 **リクエストボディ**:
 ```json
