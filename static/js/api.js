@@ -163,13 +163,13 @@ export async function createArticle(arg1, arg2) {
     return await res.json();
 }
 
-export async function deleteArticle(path, baseRevision = "") {
+export async function deleteArticle(path, baseRevision = "", siteID = currentSite) {
 	await ensureCSRFToken();
-	const res = await fetch(withSite('/admin/api/delete'), {
+	const res = await fetch(withSite('/admin/api/delete', siteID), {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
-            ...siteHeaders(),
+            ...siteHeaders(siteID),
             ...getCSRFHeaders()
         },
 		body: JSON.stringify({ path, base_revision: baseRevision })

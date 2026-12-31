@@ -177,3 +177,32 @@ test("partial success warning persists across reload and suppresses mutations un
     warnings.clearSite("blog");
     assert.equal(warnings.has("blog", "article.md"), false);
 });
+
+test("local deletion stays pinned to the selected site during asynchronous CSRF retrieval", async t => {
+    mockBrowser(t);
+    const stored = new Map();
+    window.localStorage = {
+        getItem: key => stored.get(key), setItem: (key, value) => stored.set(key, value),
+        removeItem: key => stored.delete(key),
+    };
+    let release;
+    const csrf = new Promise(resolve => { release = resolve; });
+    const requests = [];
+    globalThis.fetch = async (url, options) => {
+        if (url.endsWith("csrf-token")) {
+            await csrf;
+            return { ok: true, json: async () => ({ csrf_token: "token" }) };
+        }
+        requests.push({ url, headers: options.headers, body: JSON.parse(options.body) });
+        return { ok: true, json: async () => ({ status: "deleted" }) };
+    };
+    const api = await import("./api.js?delete-scope");
+    api.setCurrentSite("blog");
+    const deletion = api.deleteArticle("article.md", "revision", "blog");
+    api.setCurrentSite("other");
+    release();
+    await deletion;
+    assert.equal(requests[0].url, "/admin/api/delete?site=blog");
+    assert.equal(requests[0].headers["X-CMS-Site"], "blog");
+    assert.deepEqual(requests[0].body, { path: "article.md", base_revision: "revision" });
+});

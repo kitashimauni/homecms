@@ -10,6 +10,7 @@ let lastSavedPayload = "";
 let lastQueuedPayload = "";
 let saveQueue = Promise.resolve();
 let deletingPath = "";
+let activeDeletionOperation = null;
 let previewTimer = null;
 let previewController = null;
 let previewRevision = 0;
@@ -205,6 +206,7 @@ export function clearEditor() {
     lastSavedPayload = "";
     lastQueuedPayload = "";
     deletingPath = "";
+    activeDeletionOperation = null;
     articleRevisionConflictPath = "";
 
     const display = document.getElementById('filename-display');
@@ -696,6 +698,12 @@ export async function deleteFile(refreshListCb, { pendingPublication = false } =
     if (!confirm(message)) return;
 
     const pathToDelete = currentPath;
+    const siteIDToDelete = API.getCurrentSite();
+    const generation = articleLoadGeneration;
+    const operation = {};
+    activeDeletionOperation = operation;
+    const isCurrent = () => API.getCurrentSite() === siteIDToDelete &&
+        currentPath === pathToDelete && articleLoadGeneration === generation;
     let deleted = false;
     clearAutoSaveTimer();
     cancelLocalPreviewTimer();
@@ -710,8 +718,14 @@ export async function deleteFile(refreshListCb, { pendingPublication = false } =
         // shadow files, otherwise a late update could recreate the deleted
         // article in the resident workspace.
         await waitForLocalPreviewUpdates();
+        if (!isCurrent()) return;
         assertEditorMutationAllowed();
-        const deleteResponse = await runGitMutation(() => API.deleteArticle(pathToDelete, currentData?.revision || ""));
+        const revision = currentData?.revision || "";
+        const deleteResponse = await runGitMutation(() => {
+            if (!isCurrent()) return null;
+            return API.deleteArticle(pathToDelete, revision, siteIDToDelete);
+        });
+        if (!deleteResponse) return;
         // Production deletion is committed at this point. The server removes
         // the corresponding file from the site-scoped preview workspace while
         // keeping the generator runtime alive for the next article.
@@ -722,9 +736,10 @@ export async function deleteFile(refreshListCb, { pendingPublication = false } =
             UI.showToast(pendingPublication ? "ローカル削除完了。本番反映は「本番反映待ちの削除」から実行してください。" : "Article deleted", "success");
         }
 
-        if (currentPath === pathToDelete) {
+        if (isCurrent()) {
             cancelMarkdownPreview();
             currentPath = "";
+            notifyArticlePathChanged();
             currentData = null;
             resetLocalPreviewClientState();
             lastSavedPayload = "";
@@ -738,6 +753,7 @@ export async function deleteFile(refreshListCb, { pendingPublication = false } =
         if (refreshListCb) await refreshListCb();
         return pathToDelete;
     } catch (e) {
+        if (!isCurrent() && !deleted) return;
         if (deleted) {
             UI.showToast("Article deleted, but refreshing the editor failed: " + e.message, "warning");
         } else if (isArticleRevisionConflict(e)) {
@@ -746,10 +762,11 @@ export async function deleteFile(refreshListCb, { pendingPublication = false } =
             UI.showToast("Delete failed: " + e.message, "error");
         }
     } finally {
-        if (deletingPath === pathToDelete) {
+        if (activeDeletionOperation === operation) {
             deletingPath = "";
+            activeDeletionOperation = null;
         }
-        if (!deleted && currentPath === pathToDelete) {
+        if (!deleted && isCurrent()) {
             handleEditorChange();
         }
     }
