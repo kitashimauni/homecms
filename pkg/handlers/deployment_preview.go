@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"encoding/hex"
 	"errors"
 	"hugo-cms/pkg/config"
 	"hugo-cms/pkg/services"
@@ -16,14 +17,14 @@ import (
 )
 
 type deploymentPreviewRequest struct {
-	Path    string `json:"path"`
-	DraftID string `json:"draft_id"`
-	Mode    string `json:"mode"`
-	PublishMethod string `json:"publish_method"`
-	PublishBranch string `json:"publish_branch"`
+	Path             string `json:"path"`
+	DraftID          string `json:"draft_id"`
+	Mode             string `json:"mode"`
+	PublishMethod    string `json:"publish_method"`
+	PublishBranch    string `json:"publish_branch"`
 	PreviewCommitSHA string `json:"preview_commit_sha"`
-	PublishTree string `json:"publish_tree"`
-	Deleted bool `json:"deleted"`
+	PublishTree      string `json:"publish_tree"`
+	Deleted          bool   `json:"deleted"`
 }
 
 func UpdateDeploymentPreview(c *gin.Context) {
@@ -156,8 +157,12 @@ func PublishDeploymentPreview(c *gin.Context) {
 		return
 	}
 
+	if (req.PublishTree != "" && !validPublishSHA(req.PublishTree)) || (req.PreviewCommitSHA != "" && !validPublishSHA(req.PreviewCommitSHA)) {
+		ErrorBadRequest(c, "Invalid publish snapshot")
+		return
+	}
 	if method == config.PublishModeDirect {
-		if len(req.PublishTree) != 40 || (mode == "preview" && len(req.PreviewCommitSHA) != 40) {
+		if req.PublishTree == "" || (mode == "preview" && req.PreviewCommitSHA == "") {
 			ErrorBadRequest(c, "Direct publish requires a confirmed snapshot")
 			return
 		}
@@ -191,18 +196,22 @@ func PublishDeploymentPreview(c *gin.Context) {
 	var err error
 	switch mode {
 	case "direct":
-		paths, pathsErr := deploymentDraftPaths(runtime, req.Path)
-		if pathsErr != nil {
-			ErrorBadRequest(c, pathsErr.Error())
-			return
+		var paths []string
+		if req.PublishTree == "" {
+			var pathsErr error
+			paths, pathsErr = deploymentDraftPaths(runtime, req.Path)
+			if pathsErr != nil {
+				ErrorBadRequest(c, pathsErr.Error())
+				return
+			}
 		}
-		prURL, err = services.PublishArticle(c.Request.Context(), runtime, token, req.DraftID, req.Path, paths)
+		prURL, err = services.PublishArticle(c.Request.Context(), runtime, token, req.DraftID, req.Path, paths, req.PublishTree)
 	case "preview":
 		store, provider, ok := deploymentDependencies(c, runtime)
 		if !ok {
 			return
 		}
-		prURL, err = services.PublishDraftPreview(c.Request.Context(), runtime, token, req.DraftID, req.Path, store, provider)
+		prURL, err = services.PublishDraftPreview(c.Request.Context(), runtime, token, req.DraftID, req.Path, store, provider, req.PreviewCommitSHA, req.PublishTree)
 	default:
 		ErrorBadRequest(c, "Invalid publish mode")
 		return
@@ -231,15 +240,19 @@ func validatePublishTarget(runtime config.SiteRuntime, method string, req deploy
 	return nil
 }
 
-// PublishChanges returns the exact changed paths for direct publication,
-// without committing, pushing, or changing the real index.
+func validPublishSHA(value string) bool {
+	if len(value) != 40 {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil && value == strings.ToLower(value)
+}
+
+// PublishChanges returns the exact diff and Git tree used to confirm publication,
+// without creating a commit, pushing, or changing the real index.
 func PublishChanges(c *gin.Context) {
 	runtime, _, ok := deploymentRuntimeAndToken(c)
 	if !ok {
-		return
-	}
-	if runtime.PublishMode != config.PublishModeDirect {
-		ErrorConflict(c, "Direct publication is not configured")
 		return
 	}
 	var req deploymentPreviewRequest
@@ -248,7 +261,48 @@ func PublishChanges(c *gin.Context) {
 		ErrorBadRequest(c, "Invalid article path")
 		return
 	}
-	paths, tree, diff, err := services.ProductionPublishPlanDiff(c.Request.Context(), runtime, req.Path)
+	method := config.PublishModePullRequest
+	if runtime.PublishMode == config.PublishModeDirect {
+		method = config.PublishModeDirect
+	}
+	// Old direct-plan clients sent only the path. New clients confirm both
+	// source and destination; reject policy drift before displaying the diff.
+	if (req.PublishMethod != "" || req.PublishBranch != "" || req.Mode != "") && validatePublishTarget(runtime, method, req) != nil {
+		RespondError(c, http.StatusConflict, "PUBLISH_TARGET_CHANGED", "Publish target changed; reload the site and confirm again")
+		return
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "" {
+		mode = "direct"
+	}
+	if (mode != "direct" && mode != "preview") || (req.Deleted && (method != config.PublishModeDirect || mode != "direct")) {
+		ErrorBadRequest(c, "Invalid publish source")
+		return
+	}
+	if mode == "preview" && !validPublishSHA(req.PreviewCommitSHA) {
+		ErrorBadRequest(c, "Preview publish requires the reviewed commit SHA")
+		return
+	}
+
+	var paths []string
+	var tree, diff string
+	var err error
+	switch {
+	case mode == "preview":
+		store, provider, ok := deploymentDependencies(c, runtime)
+		if !ok {
+			return
+		}
+		paths, tree, diff, err = services.DraftPreviewPublishPlan(c.Request.Context(), runtime, req.DraftID, req.Path, req.PreviewCommitSHA, store, provider)
+	case method == config.PublishModeDirect:
+		paths, tree, diff, err = services.ProductionPublishPlanDiff(c.Request.Context(), runtime, req.Path)
+	default:
+		paths, tree, diff, err = services.ArticlePublishPlan(c.Request.Context(), runtime, req.Path)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		ErrorNotFound(c, "Deployment preview does not exist")
+		return
+	}
 	if err != nil {
 		handlePublishError(c, err)
 		return
@@ -298,27 +352,7 @@ func deploymentDependencies(c *gin.Context, runtime config.SiteRuntime) (*servic
 }
 
 func deploymentDraftPaths(runtime config.SiteRuntime, articlePath string) ([]string, error) {
-	articlePath = strings.TrimSpace(articlePath)
-	if strings.ToLower(filepath.Ext(articlePath)) != ".md" || services.SafeJoin(runtime.RepoPath, runtime.ContentDir, articlePath) == "" {
-		return nil, errors.New("invalid article path")
-	}
-	repoArticle := filepath.ToSlash(filepath.Join(runtime.ContentDir, filepath.FromSlash(articlePath)))
-	paths := []string{repoArticle}
-	base := strings.ToLower(filepath.Base(articlePath))
-	if base == "index.md" || base == "_index.md" {
-		paths[0] = filepath.ToSlash(filepath.Dir(filepath.FromSlash(repoArticle)))
-		return paths, nil
-	}
-	content, err := os.ReadFile(services.SafeJoin(runtime.RepoPath, runtime.ContentDir, articlePath))
-	if err != nil {
-		return nil, errors.New("article must be saved before deployment preview")
-	}
-	_, body, _, err := services.ParseFrontMatter(content)
-	if err != nil {
-		body = string(content)
-	}
-	paths = append(paths, services.MarkdownPreviewMediaPaths(runtime, articlePath, body)...)
-	return paths, nil
+	return services.DraftArticlePathsForRuntime(runtime, articlePath)
 }
 
 func handleDeploymentError(c *gin.Context, operation string, err error) {
@@ -371,7 +405,7 @@ func handlePublishError(c *gin.Context, err error) {
 	case errors.Is(err, services.ErrDraftPreviewNotReady):
 		RespondError(c, http.StatusConflict, publishPreviewNotReadyCode, "The deployment preview is not ready for Publish")
 	case errors.Is(err, services.ErrDraftPreviewStale):
-		RespondError(c, http.StatusConflict, publishPreviewStaleCode, "The deployment preview is stale; update it or use direct Publish")
+		RespondError(c, http.StatusConflict, publishPreviewStaleCode, "The confirmed Publish snapshot is stale; review the changes again")
 	case errors.Is(err, services.ErrDraftPreviewBranchMoved):
 		RespondError(c, http.StatusConflict, publishBranchMovedCode, "The Publish branch changed while it was being verified")
 	case services.IsPreviewProviderError(err, services.PreviewProviderInvalidInput):

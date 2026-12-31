@@ -63,10 +63,16 @@ func ValidateMediaRepoPathForRuntime(runtime config.SiteRuntime, repoPath string
 	if repoPath == "" || !isAllowedMediaExtension(repoPath) {
 		return false
 	}
+	return validateMediaRepoPath(runtime, staticMediaTargetForRuntime(runtime), repoPath)
+}
+
+func validateMediaRepoPath(runtime config.SiteRuntime, staticMedia staticMediaTarget, repoPath string) bool {
+	if repoPath == "" || !isAllowedMediaExtension(repoPath) {
+		return false
+	}
 	normalized := filepath.ToSlash(filepath.Clean(repoPath))
 	staticPrefix := filepath.ToSlash(filepath.Clean(runtime.StaticDir)) + "/"
 	contentPrefix := filepath.ToSlash(filepath.Clean(runtime.ContentDir)) + "/"
-	staticMedia := staticMediaTargetForRuntime(runtime)
 	staticMediaPrefix := filepath.ToSlash(filepath.Clean(staticMedia.repoRelDir)) + "/"
 	if normalized == "." ||
 		(!strings.HasPrefix(normalized, staticPrefix) &&

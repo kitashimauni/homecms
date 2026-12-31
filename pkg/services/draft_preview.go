@@ -248,6 +248,9 @@ func draftPreviewMatchesWorkingTreeLocked(ctx context.Context, runtime config.Si
 	if state.SiteID != runtime.ID {
 		return false, fmt.Errorf("draft preview does not belong to the selected site")
 	}
+	if runtime.PublishMode == config.PublishModeDirect {
+		return directDraftMatchesWorkingTreeLocked(ctx, runtime, state)
+	}
 	validatedPaths, err := validateDraftPaths(runtime.RepoPath, state.Paths)
 	if err != nil {
 		return false, err
@@ -294,7 +297,7 @@ func commitAndPushDraftPreview(ctx context.Context, runtime config.SiteRuntime, 
 	return commitAndPushDraftPreviewLocked(ctx, runtime, token, draftID, paths, push)
 }
 
-func commitAndPushDraftPreviewLocked(ctx context.Context, runtime config.SiteRuntime, token, draftID string, paths []string, push gitPushFunc) (string, string, error) {
+func commitAndPushDraftPreviewLocked(ctx context.Context, runtime config.SiteRuntime, token, draftID string, paths []string, push gitPushFunc, expectedTree ...string) (string, string, error) {
 	commandContext, cancel := context.WithTimeout(ctx, config.GitCommandTimeout)
 	defer cancel()
 	ctx = commandContext
@@ -349,6 +352,10 @@ func commitAndPushDraftPreviewLocked(ctx context.Context, runtime config.SiteRun
 		return "", "", fmt.Errorf("write draft tree: %w", err)
 	}
 	treeSHA = strings.TrimSpace(treeSHA)
+	// Compare the exact tree that will be committed before updating either ref.
+	if len(expectedTree) > 1 || (len(expectedTree) == 1 && expectedTree[0] != "" && !strings.EqualFold(expectedTree[0], treeSHA)) {
+		return "", "", ErrDraftPreviewStale
+	}
 	baseTree, err := runGitCommand(ctx, runtime.RepoPath, nil, "rev-parse", baseCommit+"^{tree}")
 	if err != nil {
 		return "", "", fmt.Errorf("read draft base tree: %w", err)
@@ -549,20 +556,20 @@ func RetryDraftPreview(ctx context.Context, siteID, draftID string, store *Draft
 // PublishDraftPreview verifies and publishes one reviewed draft as an atomic
 // draft operation. Update, retry, and cleanup for the same draft cannot move
 // its branch until the pull request lookup or creation has completed.
-func PublishDraftPreview(ctx context.Context, runtime config.SiteRuntime, token, draftID, requestedArticlePath string, store *DraftPreviewStore, provider PreviewDeploymentProvider) (string, error) {
-	return publishDraftPreview(ctx, runtime, token, draftID, requestedArticlePath, store, provider, remoteDraftBranchCommit, CreateDraftPreviewPullRequest)
+func PublishDraftPreview(ctx context.Context, runtime config.SiteRuntime, token, draftID, requestedArticlePath string, store *DraftPreviewStore, provider PreviewDeploymentProvider, expected ...string) (string, error) {
+	return publishDraftPreview(ctx, runtime, token, draftID, requestedArticlePath, store, provider, remoteDraftBranchCommit, CreateDraftPreviewPullRequest, expected...)
 }
 
 // PublishArticle creates a draft PR from the current production working tree.
 // It deliberately does not consult Deployment Preview state, so publishing
 // remains available when that optional integration is disabled or unavailable.
-func PublishArticle(ctx context.Context, runtime config.SiteRuntime, token, draftID, requestedArticlePath string, paths []string) (string, error) {
+func PublishArticle(ctx context.Context, runtime config.SiteRuntime, token, draftID, requestedArticlePath string, paths []string, expectedTree ...string) (string, error) {
 	return publishArticle(ctx, runtime, token, draftID, requestedArticlePath, paths, func(_ string, pushToken string, args ...string) (string, error) {
 		return ExecuteGitWithTokenForRuntime(runtime, pushToken, args...)
-	}, remoteDraftBranchCommit, CreateArticlePullRequest)
+	}, remoteDraftBranchCommit, CreateArticlePullRequest, expectedTree...)
 }
 
-func publishArticle(ctx context.Context, runtime config.SiteRuntime, token, draftID, requestedArticlePath string, paths []string, push gitPushFunc, remoteHead draftPreviewRemoteHeadFunc, createPullRequest draftPreviewPullRequestFunc) (string, error) {
+func publishArticle(ctx context.Context, runtime config.SiteRuntime, token, draftID, requestedArticlePath string, paths []string, push gitPushFunc, remoteHead draftPreviewRemoteHeadFunc, createPullRequest draftPreviewPullRequestFunc, expectedTree ...string) (string, error) {
 	if push == nil || remoteHead == nil || createPullRequest == nil {
 		return "", fmt.Errorf("article publish dependencies are required")
 	}
@@ -576,18 +583,35 @@ func publishArticle(ctx context.Context, runtime config.SiteRuntime, token, draf
 	if err != nil {
 		return "", err
 	}
-	validatedPaths, err := validateDraftPaths(runtime.RepoPath, paths)
-	if err != nil {
-		return "", err
-	}
-	if validatedPaths[0] != draftArticleRepoPath(runtime, articlePath) {
-		return "", fmt.Errorf("draft paths do not match article path")
-	}
-
 	unlockOperation := lockDraftPreviewOperation(runtime.ID, draftID)
 	defer unlockOperation()
 
-	branch, commitSHA, err := commitAndPushDraftPreview(ctx, runtime, token, draftID, validatedPaths, push)
+	unlockRepo := LockRepositoryOperation(runtime)
+	// For confirmed requests rederive the media and bundle scope under the very
+	// lock used to build the tree, instead of using stale handler-side reads.
+	if len(expectedTree) > 0 && expectedTree[0] != "" {
+		if err := validatePublishArticleExists(runtime, articlePath); err != nil {
+			unlockRepo()
+			return "", err
+		}
+		paths, err = DraftArticlePathsForRuntime(runtime, articlePath)
+		if err != nil {
+			unlockRepo()
+			return "", err
+		}
+	}
+	validatedPaths, err := validateDraftPaths(runtime.RepoPath, paths)
+	if err != nil {
+		unlockRepo()
+		return "", err
+	}
+	if validatedPaths[0] != draftArticleRepoPath(runtime, articlePath) {
+		unlockRepo()
+		return "", fmt.Errorf("draft paths do not match article path")
+	}
+
+	branch, commitSHA, err := commitAndPushDraftPreviewLocked(ctx, runtime, token, draftID, validatedPaths, push, expectedTree...)
+	unlockRepo()
 	if err != nil {
 		return "", err
 	}
@@ -625,7 +649,7 @@ func publishArticle(ctx context.Context, runtime config.SiteRuntime, token, draf
 	return pullRequestURL, nil
 }
 
-func publishDraftPreview(ctx context.Context, runtime config.SiteRuntime, token, draftID, requestedArticlePath string, store *DraftPreviewStore, provider PreviewDeploymentProvider, remoteHead draftPreviewRemoteHeadFunc, createPullRequest draftPreviewPullRequestFunc) (string, error) {
+func publishDraftPreview(ctx context.Context, runtime config.SiteRuntime, token, draftID, requestedArticlePath string, store *DraftPreviewStore, provider PreviewDeploymentProvider, remoteHead draftPreviewRemoteHeadFunc, createPullRequest draftPreviewPullRequestFunc, expected ...string) (string, error) {
 	if store == nil || provider == nil || remoteHead == nil || createPullRequest == nil {
 		return "", fmt.Errorf("draft preview publish dependencies are required")
 	}
@@ -643,18 +667,29 @@ func publishDraftPreview(ctx context.Context, runtime config.SiteRuntime, token,
 	unlockOperation := lockDraftPreviewOperation(runtime.ID, draftID)
 	defer unlockOperation()
 
+	if err := checkExpectedDraftSHA(store, runtime.ID, draftID, expected); err != nil {
+		return "", err
+	}
 	state, err := refreshDraftPreview(ctx, runtime.ID, draftID, store, provider)
 	if err != nil {
 		return "", err
 	}
-	if state.ArticlePath != articlePath {
-		return "", ErrDraftPreviewArticleMismatch
-	}
-	if state.Status != PreviewDeploymentReady || state.URL == "" {
-		return "", ErrDraftPreviewNotReady
+	if err := validateReadyDraftForPublish(state, articlePath, expected); err != nil {
+		return "", err
 	}
 
 	unlocksRepository := LockRepositoryOperation(runtime)
+	if len(expected) == 2 && expected[1] != "" {
+		tree, treeErr := draftCommitTree(ctx, runtime, state.CommitSHA)
+		if treeErr != nil {
+			unlocksRepository()
+			return "", treeErr
+		}
+		if !strings.EqualFold(expected[1], tree) {
+			unlocksRepository()
+			return "", ErrDraftPreviewStale
+		}
+	}
 	matches, matchErr := draftPreviewMatchesWorkingTreeLocked(ctx, runtime, state)
 	unlocksRepository()
 	if matchErr != nil {

@@ -32,7 +32,7 @@ media:
 
 `.homecms.yml` はジェネレーター非依存の設定です。`content.collections` は既存UIが利用する `collections` 形式へサーバー側で変換されます。`frontmatter` は `yaml`、`toml`、`json` を指定できます。
 
-`media.folder` はリポジトリルート基準の保存先です。Site Registryや環境変数で `static_media_dir` / `STATIC_MEDIA_DIR` が指定されていない場合、static media mode の一覧・アップロード・削除・raw配信はこのフォルダを使います。`media.public_path` はMarkdownへ挿入する公開パスのベースです。
+`media.folder` はリポジトリルート基準の保存先です。Site Registryや環境変数で `static_media_dir` / `STATIC_MEDIA_DIR` が指定されていない場合、static media mode の一覧・アップロード・削除・raw配信はこのフォルダを使います。`media.public_path` はMarkdownへ挿入する公開パスのベースです。 Markdown Previewと直接公開でもこの設定を逆引きします。例えば `media.folder: src/images` と `media.public_path: /images` なら、`/images/hero.png` は `src/images/hero.png` に対応し、同名の `static/images/hero.png` は対象になりません。直接公開はMarkdown本文のメディア参照に加えて、image/file widgetおよび一般的なFront Matterメディアキー（cover、image、gallery等）の参照を含めます。旧記事の参照先は、削除された追跡済みファイルだけを含めます。任意のカスタムテンプレートで間接的に読み込むファイルは自動検出の対象外です。
 
 記事ごとのmediaは `content.collections[].media_folder` で有効化できます。`{{dirname}}` は選択中のMarkdown記事のディレクトリに展開されるため、`{{dirname}}` は記事と同じディレクトリ、`{{dirname}}/images` は記事ディレクトリ配下の `images` を対象にします。Article Mediaの一覧・アップロード・削除は同じ解決結果を使用し、Markdownへ返すpathは記事ディレクトリからの相対pathです。page bundleではcollection設定がない場合も従来どおり記事ディレクトリを対象にします。collectionの設定がない通常記事では、`ARTICLE_MEDIA_DIR` またはSite Registryの `article_media_dir` を後方互換として使用します。
 

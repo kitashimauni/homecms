@@ -68,10 +68,29 @@ func productionPublishPathsLocked(runtime config.SiteRuntime, requestedPath stri
 	if len(paths) == 0 {
 		return nil, nil // new article removed locally, no production deletion
 	}
+	mediaTarget := staticMediaTargetForRuntime(runtime)
+	configuredFields := make(map[string]bool)
+	if collection, err := GetCollectionForPathForRuntime(runtime, repoArticle); err == nil {
+		for _, field := range collection.Fields {
+			widget := strings.ToLower(strings.TrimSpace(field.Widget))
+			if widget == "image" || widget == "file" {
+				configuredFields[field.Name] = true
+			}
+		}
+	}
 	readReferences := func(content string, deletedOnly bool) error {
-		_, body, _, err := ParseFrontMatter([]byte(content))
+		addReference := func(rawURL string) error {
+			p, external, ok := resolveMediaReference(runtime, mediaTarget, articlePath, rawURL)
+			if ok && external == "" {
+				return add(p, deletedOnly)
+			}
+			return nil
+		}
+		frontMatter, body, _, err := ParseFrontMatter([]byte(content))
 		if err != nil {
 			body = content
+		} else if err := walkFrontMatterMediaReferences(frontMatter, configuredFields, addReference); err != nil {
+			return err
 		}
 		reader := goldmarktext.NewReader([]byte(body))
 		document := markdownPreviewRenderer.Parser().Parse(reader)
@@ -88,11 +107,8 @@ func productionPublishPathsLocked(runtime config.SiteRuntime, requestedPath stri
 			default:
 				return ast.WalkContinue, nil
 			}
-			p, external, ok := previewImageTargetPath(runtime, articlePath, string(dest))
-			if ok && external == "" {
-				if err := add(p, deletedOnly); err != nil {
-					return ast.WalkStop, err
-				}
+			if err := addReference(string(dest)); err != nil {
+				return ast.WalkStop, err
 			}
 			return ast.WalkContinue, nil
 		})
@@ -166,4 +182,74 @@ func productionPublishPathsLocked(runtime config.SiteRuntime, requestedPath stri
 	}
 	sort.Strings(paths[1:])
 	return validateDraftPaths(runtime.RepoPath, paths)
+}
+
+
+// Only media-valued front matter participates in publication. A plain
+// title, caption or prose field naming a local file must not publish it.
+func walkFrontMatterMediaReferences(frontMatter map[string]interface{}, configuredFields map[string]bool, visit func(string) error) error {
+	var walk func(interface{}, bool) error
+	walk = func(value interface{}, mediaField bool) error {
+		switch v := value.(type) {
+		case string:
+			if mediaField {
+				return visit(v)
+			}
+		case []string:
+			if mediaField {
+				for _, item := range v {
+					if err := visit(item); err != nil {
+						return err
+					}
+				}
+			}
+		case []interface{}:
+			for _, item := range v {
+				if err := walk(item, mediaField); err != nil {
+					return err
+				}
+			}
+		case map[string]interface{}:
+			for key, item := range v {
+				if err := walk(item, isFrontMatterMediaKey(key) || (mediaField && isFrontMatterMediaValueKey(key))); err != nil {
+					return err
+				}
+			}
+		case map[interface{}]interface{}:
+			for k, item := range v {
+				if key, ok := k.(string); ok {
+					if err := walk(item, isFrontMatterMediaKey(key) || (mediaField && isFrontMatterMediaValueKey(key))); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	}
+	for key, value := range frontMatter {
+		if err := walk(value, configuredFields[key] || isFrontMatterMediaKey(key)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var frontMatterMediaKeyNormalizer = strings.NewReplacer("_", "", "-", "")
+
+func isFrontMatterMediaKey(key string) bool {
+	key = frontMatterMediaKeyNormalizer.Replace(strings.ToLower(key))
+	switch key {
+	case "cover", "thumbnail", "thumbnails", "gallery", "avatar", "banner", "poster", "logo", "icon", "media", "file", "files", "attachment", "attachments", "video", "videos":
+		return true
+	}
+	return strings.HasSuffix(key, "image") || strings.HasSuffix(key, "images") ||
+		strings.HasSuffix(key, "imageurl") || strings.HasSuffix(key, "imagepath")
+}
+
+func isFrontMatterMediaValueKey(key string) bool {
+	switch strings.ToLower(key) {
+	case "src", "path", "url":
+		return true
+	}
+	return false
 }
