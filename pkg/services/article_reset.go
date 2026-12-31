@@ -108,7 +108,7 @@ func readArticleFromHEAD(runtime config.SiteRuntime, gitPath string) ([]byte, bo
 		return nil, false, fmt.Errorf("resolve Git HEAD: %w", err)
 	}
 
-	listTree := exec.CommandContext(ctx, "git", "ls-tree", "-z", "HEAD", "--", gitPath)
+	listTree := exec.CommandContext(ctx, "git", "--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", gitPath)
 	listTree.Dir = runtime.RepoPath
 	treeOutput, err := listTree.Output()
 	if err != nil {
@@ -121,7 +121,7 @@ func readArticleFromHEAD(runtime config.SiteRuntime, gitPath string) ([]byte, bo
 		return nil, false, nil
 	}
 	fields := strings.Fields(string(bytes.TrimSuffix(treeOutput, []byte{0})))
-	if len(fields) < 3 || fields[1] != "blob" {
+	if len(fields) < 3 || fields[1] != "blob" || (fields[0] != "100644" && fields[0] != "100755") {
 		return nil, false, fmt.Errorf("Git HEAD article is not a file")
 	}
 

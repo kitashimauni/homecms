@@ -178,10 +178,11 @@ export async function deleteArticle(path, baseRevision = "") {
 	return await res.json();
 }
 
-export async function resetArticle(path, siteID = currentSite, confirmDelete = false) {
+export async function resetArticle(path, siteID = currentSite, confirmDelete = false, requireMissing = false) {
     await ensureCSRFToken();
     const body = { path };
     if (confirmDelete) body.confirm_delete = true;
+    if (requireMissing) body.require_missing = true;
     const res = await fetch(withSite('/admin/api/article/reset', siteID), {
         method: 'POST',
         headers: {
@@ -223,11 +224,25 @@ export async function runSync(siteID = currentSite) {
     return await res.json();
 }
 
-export async function getPublishChanges(path, siteID = currentSite) {
+export async function fetchPendingArticleDeletions(siteID = currentSite, signal) {
+    const res = await fetch(withSite('/admin/api/publish/pending-deletions', siteID), { headers: siteHeaders(siteID), signal });
+    if (!res.ok) throw await responseError(res, "削除待ちの記事を取得できませんでした。");
+    const data = await res.json();
+    if (!Array.isArray(data?.paths) || !data.paths.every(path => typeof path === 'string' && path.length)) {
+        throw new Error("削除待ちの記事一覧が不正です。");
+    }
+    return data.paths;
+}
+
+export async function getPublishChanges(path, siteID = currentSite, { draftID, mode, method, branch, previewCommit, deleted } = {}) {
     const res = await fetchWithCSRF(withSite('/admin/api/publish/changes', siteID), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...siteHeaders(siteID) },
-        body: JSON.stringify({ path }),
+        body: JSON.stringify({
+            path, draft_id: draftID, mode, publish_method: method, publish_branch: branch,
+            preview_commit_sha: mode === 'preview' ? previewCommit : undefined,
+            deleted: deleted || undefined,
+        }),
     });
     if (!res.ok) throw await responseError(res, "公開対象ファイルを確認できませんでした。");
     const data = await res.json();

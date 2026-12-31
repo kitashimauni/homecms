@@ -3,12 +3,13 @@ import * as UI from './ui.js';
 import * as Editor from './editor.js';
 import {
     getPublishMode,
-    publishConfirmationMessage,
+    confirmAndPublish,
     publishDialog,
     publishMethod,
     publishResultMessage,
     publishStatusLabel,
 } from './publish.js';
+import { createPendingDeletionSyncWarnings, renderPendingDeletions } from './pending_deletions.js';
 import { createSiteRequestTracker } from './site_request.js';
 import { reloadConfigAfterSync } from './config_reload.js';
 import {
@@ -52,6 +53,7 @@ let localPreviewURLResolution = null;
 let localPreviewFreshReloadKeySeen = "";
 let localPreviewLiveReload = null;
 const siteRequestTracker = createSiteRequestTracker();
+const pendingDeletionSyncWarnings = createPendingDeletionSyncWarnings();
 
 const LOCAL_PREVIEW_POLL_MS = 3000;
 const LOCAL_PREVIEW_FRESH_NAVIGATION_MAX_ATTEMPTS = 120;
@@ -137,11 +139,11 @@ async function init() {
     window.deleteFile = async () => {
         const siteID = API.getCurrentSite();
         const generation = siteRequestTracker.generation;
-        const path = await Editor.deleteFile(refreshFileList);
+        const direct = publishMethod(cmsConfig) === 'direct';
+        // Local deletion is a separate operation; the server-derived list
+        // keeps the user able to retry or restore even after a page reload.
+        await Editor.deleteFile(() => refreshFileList(siteID, null, generation), { pendingPublication: direct });
         updatePublishButtonAvailability();
-        if (path && isCurrentSiteContext(siteID, generation) && publishMethod(cmsConfig) === 'direct' && !Editor.getCurrentPath()) {
-            await runPublish(path, Editor.getOrCreateDraftID(siteID, path), true);
-        }
     };
     window.insertImage = () => {
         const currentPath = Editor.getCurrentPath();
@@ -407,15 +409,50 @@ async function loadFile(path) {
 }
 
 async function refreshFileList(siteID = API.getCurrentSite(), request = null, generation = request?.generation ?? siteRequestTracker.generation) {
-    if (!isCurrentSiteContext(siteID, generation) || (request && !isCurrentSiteRequest(request))) return null;
+    const isSiteCurrent = () => isCurrentSiteContext(siteID, generation);
+    const isCurrent = () => isSiteCurrent() && (!request || isCurrentSiteRequest(request));
+    if (!isCurrent()) return null;
     try {
-        const files = await API.fetchArticles(siteID, request?.controller.signal);
-        if (files && isCurrentSiteContext(siteID, generation) && (!request || isCurrentSiteRequest(request))) {
+        const direct = publishMethod(cmsConfig) === 'direct';
+        const pendingRequest = direct
+            ? API.fetchPendingArticleDeletions(siteID, request?.controller.signal)
+                .then(paths => ({ paths })).catch(error => ({ paths: [], error }))
+            : Promise.resolve({ paths: [] });
+        const [files, pending] = await Promise.all([
+            API.fetchArticles(siteID, request?.controller.signal), pendingRequest,
+        ]);
+        if (files && isCurrent()) {
             UI.renderFileList(files, cmsConfig);
+            if (direct) {
+                renderPendingDeletions(document.getElementById('file-list'), pending.paths, {
+                    error: pending.error,
+                    requiresSync: path => pendingDeletionSyncWarnings.has(siteID, path),
+                    onRetry: () => refreshFileList(siteID, null, generation),
+                    onPublish: async path => {
+                        if (!isSiteCurrent() || pendingDeletionSyncWarnings.has(siteID, path)) return;
+                        await runPublish(path, Editor.getOrCreateDraftID(siteID, path), true);
+                    },
+                    onRestore: async path => {
+                        if (!isSiteCurrent() || publishInProgress || pendingDeletionSyncWarnings.has(siteID, path)) return;
+                        if (!confirm(`「${path}」をローカルのGit HEAD版から復元しますか？ 本番の変更は行いません。`)) return;
+                        if (!isSiteCurrent()) return;
+                        try {
+                            const response = await Editor.runGitMutation(() => API.resetArticle(path, siteID, false, true));
+                            if (isSiteCurrent()) UI.showToast(response?.local_preview_sync === false
+                                ? "記事を復元しましたがLocal Live Previewの同期に失敗しました。"
+                                : "Git HEAD版の記事を復元しました。", response?.local_preview_sync === false ? "warning" : "success");
+                        } catch (error) {
+                            if (isSiteCurrent()) UI.showToast("復元できませんでした: " + error.message, "error");
+                        } finally {
+                            if (isSiteCurrent()) await refreshFileList(siteID, null, generation);
+                        }
+                    },
+                });
+            }
             return files;
         }
     } catch (e) {
-        if (e?.name === 'AbortError' || !isCurrentSiteContext(siteID, generation) || (request && !isCurrentSiteRequest(request))) return null;
+        if (e?.name === 'AbortError' || !isCurrent()) return null;
         UI.showToast("Failed to fetch file list", "error");
     }
     return null;
@@ -1056,6 +1093,7 @@ async function runSync() {
         syncResponseReceived = true;
         if (data.status === 'ok') {
             syncCompleted = true;
+            pendingDeletionSyncWarnings.clearSite(siteID);
             if (!isCurrentSiteContext(siteID, siteGeneration)) return;
             resetLocalPreviewArticleURL();
             closeEmbeddedLocalPreview();
@@ -1146,7 +1184,7 @@ async function runPublish(path, draftID, deleted = false) {
     const siteGeneration = siteRequestTracker.generation;
     const isCurrent = () => (
         isCurrentSiteContext(siteID, siteGeneration) &&
-        (deleted ? !Editor.getCurrentPath() : path === Editor.getCurrentPath() && draftID === Editor.getDraftID())
+        (deleted ? Editor.getCurrentPath() !== path : path === Editor.getCurrentPath() && draftID === Editor.getDraftID())
     );
     if (publishInProgress) {
         UI.showToast("Publish is already running", "warning");
@@ -1178,38 +1216,29 @@ async function runPublish(path, draftID, deleted = false) {
             deploymentStatus: deploymentState?.status,
             previewCommit: deploymentState?.commit_sha,
         };
-        const mode = getPublishMode(options);
-        const payload = deleted ? { path, content: "" } : Editor.getPayload();
+        const payload = deleted ? null : Editor.getPayload();
         const unchanged = () => isCurrent() && method === publishMethod(cmsConfig)
             && branch === cmsConfig?._cms?.publish?.branch
             && (deleted || (!Editor.hasUnsavedChanges() && JSON.stringify(payload) === JSON.stringify(Editor.getPayload())
                 && options.deploymentStatus === deploymentState?.status && options.previewCommit === deploymentState?.commit_sha));
         const direct = method === 'direct';
-        const plan = direct ? await API.getPublishChanges(path, siteID) : undefined;
-        options.expectedTree = plan?.tree;
-        const diff = direct ? { diff: plan.diff, type: 'saved' } : await API.getDiff(payload, siteID);
-        if (!isCurrent()) return;
-        if (!unchanged() || diff.type === "unsaved" || typeof diff.diff !== "string") {
-            UI.showToast("確認中に公開内容が変わりました。再度差分を確認してください。", "warning");
-            return;
-        }
-        const accepted = await publishDialog({
-            title: deleted ? '削除を本番にも反映しますか？' : '公開内容の確認',
-            message: publishConfirmationMessage({ ...options, paths: plan?.paths }),
-            diff: diff.diff,
-            action: direct ? (deleted ? '本番から削除する' : '本番に直接 push') : 'PR を作成',
+        const result = await confirmAndPublish({
+            path, draftID, siteID, options, api: API,
+            runMutation: Editor.runGitMutation, isCurrent, unchanged,
+            onPushStart: () => {
+                if (btn) btn.textContent = direct ? "本番に push 中…" : "PR を作成中…";
+            },
         });
-        if (!accepted || !isCurrent()) return;
-        if (!unchanged()) {
+        if (result.status === 'changed') {
             UI.showToast("確認中に公開内容が変わりました。再度差分を確認してください。", "warning");
             return;
         }
-        if (btn) btn.textContent = direct ? "本番に push 中…" : "PR を作成中…";
-        const data = await Editor.runGitMutation(() => API.runPublish(path, draftID, siteID, mode, options));
-        if (data.status !== 'ok') throw new Error("公開結果を確認できませんでした。");
+        if (result.status !== 'ok') return;
+        const data = result.data;
+        if (deleted && data.local_sync_required) pendingDeletionSyncWarnings.mark(siteID, path);
         const url = UI.safeExternalURL(data.url);
         if (!direct && url) window.open(url, '_blank', 'noopener');
-        if (isCurrent()) await refreshFileList(siteID, null, siteGeneration);
+        if (!deleted && isCurrent()) await refreshFileList(siteID, null, siteGeneration);
         await publishDialog({
             title: `${siteID}・${path} — ${data.local_sync_required ? '要同期' : 'Git 反映結果'}`,
             message: publishResultMessage(data),
@@ -1224,6 +1253,7 @@ async function runPublish(path, draftID, deleted = false) {
         UI.showToast(`Publish failed${details ? ` (${details})` : ""}: ${e.message}`, "error");
     } finally {
         publishInProgress = false;
+        if (deleted && isCurrent()) await refreshFileList(siteID, null, siteGeneration);
         if (btn) {
             btn.innerHTML = originalText;
             btn.disabled = false;

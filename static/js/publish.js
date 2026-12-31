@@ -100,3 +100,28 @@ export function publishDialog({ title, message, diff, action, url }) {
         dialog.showModal();
     });
 }
+
+// Both publication methods use the server's plan rather than an independent
+// article diff. The same tree and preview SHA are passed back on confirmation.
+export async function confirmAndPublish({
+    path, draftID, siteID, options, api, runMutation, isCurrent, unchanged,
+    onPushStart, dialog = publishDialog,
+}) {
+    const mode = getPublishMode(options);
+    const plan = await api.getPublishChanges(path, siteID, { ...options, draftID, mode });
+    if (!isCurrent()) return { status: "interrupted" };
+    if (!unchanged()) return { status: "changed" };
+    const direct = options.method === "direct";
+    const accepted = await dialog({
+        title: options.deleted ? '削除を本番にも反映しますか？' : '公開内容の確認',
+        message: publishConfirmationMessage({ ...options, paths: plan.paths }),
+        diff: plan.diff,
+        action: direct ? (options.deleted ? '本番から削除する' : '本番に直接 push') : 'PR を作成',
+    });
+    if (!accepted || !isCurrent()) return { status: "interrupted" };
+    if (!unchanged()) return { status: "changed" };
+    onPushStart?.();
+    const data = await runMutation(() => api.runPublish(path, draftID, siteID, mode, { ...options, expectedTree: plan.tree }));
+    if (data.status !== 'ok') throw new Error("公開結果を確認できませんでした。");
+    return { status: "ok", data };
+}

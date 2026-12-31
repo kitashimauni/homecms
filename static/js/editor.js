@@ -678,7 +678,7 @@ export async function saveFile() {
     }
 }
 
-export async function deleteFile(refreshListCb) {
+export async function deleteFile(refreshListCb, { pendingPublication = false } = {}) {
     if (gitSyncInProgress) {
         return UI.showToast(GIT_SYNC_WRITE_PAUSED_MESSAGE, "warning");
     }
@@ -690,7 +690,10 @@ export async function deleteFile(refreshListCb) {
         return UI.showToast("Article deletion is already in progress", "warning");
     }
 
-    if (!confirm("Are you sure you want to delete this article?\nThis action cannot be undone.")) return;
+    const message = pendingPublication
+        ? "記事をローカルで削除しますか？\n本番から削除するには一覧の「削除を公開」を選んでください。本番のHEAD版を復元することもできます（未公開の変更は失われます）。"
+        : "Are you sure you want to delete this article?\nThis action cannot be undone.";
+    if (!confirm(message)) return;
 
     const pathToDelete = currentPath;
     let deleted = false;
@@ -716,7 +719,7 @@ export async function deleteFile(refreshListCb) {
         if (deleteResponse?.local_preview_sync === false) {
             UI.showToast("Article deleted, but Local Live Preview sync failed", "warning");
         } else {
-            UI.showToast("Article deleted", "success");
+            UI.showToast(pendingPublication ? "ローカル削除完了。本番反映は「本番反映待ちの削除」から実行してください。" : "Article deleted", "success");
         }
 
         if (currentPath === pathToDelete) {

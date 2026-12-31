@@ -455,13 +455,19 @@ Git Sync成功後は、対象siteのLocal Live Preview processとshadow workspac
 
 ### POST /admin/api/publish/changes
 
-サイトの `publish.mode: direct` が有効な場合、`{"path":"posts/hello.md"}` を送ると、対象記事・関連画像の実際の変更ファイル一覧 `paths` と確認用Git tree SHA `tree`、同じtreeから生成した差分 `diff` を返します。実際のindex、branch、working treeは変更しません。公開確認画面で表示し、次のPublishリクエストにtreeを含めます。
+PR方式・直接公開の両方で、公開確認に使う変更ファイル一覧 `paths`、確認用Git tree SHA `tree`、同じGitオブジェクトから生成した差分 `diff` を返します。新しいクライアントはPublishと同じ `path`、`draft_id`、`mode`、`publish_method`、`publish_branch`、必要に応じて `deleted` と `preview_commit_sha` を送ります。実際のindex、branch、working treeは変更しません。公開確認画面で表示し、次のPublishリクエストの `publish_tree` にtreeを含めます。previewの場合は確認対象のdeployment commitを明示し、stateが変更されていれば409を返します。
+
+### GET /admin/api/publish/pending-deletions
+
+直接公開サイトで、現在の本番branchに記録されているがローカルworking treeに存在しない記事の相対パス（`paths` 配列）を返します。ローカル削除を公開せずにキャンセルした場合やpush失敗後、ブラウザーを再読み込みしてもこの一覧から再試行できます。未公開の削除を取り消す場合は既存のReset APIに `require_missing: true` を指定すると、対象記事がまだ存在しない場合に限りHEADの内容を復元します。
 
 ### POST /admin/api/publish
 
 サイトの `publish.mode` が公開先を決めます。既定の `pull_request` では従来通りPRを作成し、明示設定した `direct` のみproduction branchへの通常pushを行います。requestの `mode` は公開する内容を選び、`preview` は確認済みのreadyなdeployment、`direct` は現在保存済みのworking treeです。
 
 直接pushの場合、`publish_method: "direct"` と `publish_branch`（サイト設定のproduction branch）、確認用 `publish_tree`、previewの場合は `preview_commit_sha` が必須です。保存内容・確認済みSHA・production branchに変更があれば409で拒否し、force pushは行いません。記事削除後の公開には明示的に `deleted: true` と `mode: "direct"` が必要です。成功時は `publish_method`、`commit_sha`、`url`、`already_published`、`local_sync_required` を返します。最後の値がtrueの場合はremoteへのpushは成功しているため、再pushせずローカルのGit状態を確認してください。
+
+PR方式でも `publish_tree` が指定されていれば、確認後に計算したtreeとの一致をdraft操作・repository操作のlock内で検証します。preview方式では `preview_commit_sha` を最新のreadyなstateと照合します。旧クライアントがこれらの確認値を送信しない場合の互換性は維持します。
 
 PRを作成する際のdraft branchの更新では、push直前に観測したremote branchのSHAを`--force-with-lease`の期待値として使用します。remote branchが存在しない場合は「存在しないこと」をlease条件にして再作成し、localに残った古いdraft refをremoteの期待値には使用しません。remote branchの観測に失敗した場合はpushせず、Publishを失敗させます。
 
@@ -484,7 +490,7 @@ PRを作成する際のdraft branchの更新では、push直前に観測したre
 
 Publish失敗時は、レスポンスに安全な`code`、利用者向け`message`、HTTPステータスが含まれます。認証情報、アクセストークン、GitHub APIのレスポンス本文は返しません。代表的な分類は次のとおりです。
 
-- `409`: `PUBLISH_ARTICLE_MISMATCH`、`PUBLISH_PREVIEW_NOT_READY`、`PUBLISH_PREVIEW_STALE`、`PUBLISH_BRANCH_MOVED`、`PUBLISH_STATE_FAILED`
+- `409`: `PUBLISH_TARGET_CHANGED`、`PUBLISH_PRODUCTION_CONFLICT`、`PUBLISH_ARTICLE_MISMATCH`、`PUBLISH_PREVIEW_NOT_READY`、`PUBLISH_PREVIEW_STALE`、`PUBLISH_BRANCH_MOVED`、`PUBLISH_STATE_FAILED`
 - `502`: `PUBLISH_GIT_PUSH_FAILED`、`PUBLISH_BRANCH_CHECK_FAILED`、`PUBLISH_PULL_REQUEST_FAILED`、`PUBLISH_PROVIDER_FAILED`
 - `401`: `UNAUTHORIZED`（GitHubセッションまたはトークンの問題）
 - `400`: `PUBLISH_PROVIDER_FAILED`（providerがリクエストを拒否）
