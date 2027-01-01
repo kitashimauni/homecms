@@ -100,3 +100,25 @@ sites:
 - 本文プレビューでMarkdown、front matter、relative imageが安全に表示される
 - provider設定サイトでは明示操作だけで`cms-preview/<draft-id>`が更新される
 - `_cms.warnings` が空配列 `[]` になる、または残ったwarningの理由を説明できる
+
+## 公開方法の変更
+
+既存の PR 運用を続ける場合、設定変更は不要です。直接公開に切り替える場合は次の手順で設定します。
+
+1. 対象リポジトリの `GIT_REMOTE`（既定 `origin`）と `GIT_BRANCH`（既定 `main`）、ログインユーザーの push 権限、ブランチ保護を確認します。PR 必須のブランチでは PR 方式を維持してください。
+2. CMS 管理者が `SITES_CONFIG_PATH` で指定する [Site Registry](configuration.md#sites_config_path) の対象サイトにだけ、下記の `publish` 設定を追加します。`.homecms.yml` には追加しません。環境変数だけで運用していた場合は、現在のサイト ID、リポジトリ、ジェネレーター、各ディレクトリ、プレビューなどの設定を Site Registry に移してから切り替えます。
+3. CMS 再起動後、Publish の確認画面でサイト、ブランチ、公開方法、変更範囲を確認します。Save と AutoSave は引き続きローカル保存です。直接公開で push が拒否された場合、PR への自動切り替えはありません。Git への反映後は外部のデプロイ結果も確認してください。
+
+```yaml
+default_site: blog
+sites:
+  - id: blog
+    repo_path: /data/repos/blog
+    generator: hugo
+    publish:
+      mode: direct
+```
+
+直接公開サイトで記事をローカル削除しても、公開確認をキャンセルした場合や push が失敗した場合は未公開の削除として一覧に残ります。サイドバーから本番への削除公開を再試行するか、本番のHEADから記事そのものを復元できます（削除前の未公開編集や削除済みメディアは復元対象ではありません）。push成功後にローカル同期が必要と表示された場合は、再pushせず同期状態を確認してください。
+
+以降の公開を PR 方式に戻すには、対象サイトの `publish.mode` を `pull_request` に変更して CMS を再起動します。公開済みのコミットはそのまま残ります。旧バージョンへ戻す際は未知のキーによる起動エラーを避けるため、先に `publish` 項目を削除してください。

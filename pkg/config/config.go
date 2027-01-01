@@ -17,6 +17,11 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+const (
+	PublishModePullRequest = "pull_request"
+	PublishModeDirect      = "direct"
+)
+
 var (
 	RepoPath         = "./repo"
 	PublicPath       = "./repo/public"
@@ -26,6 +31,7 @@ var (
 	PublicDir        = "public"
 	SiteGenerator    = "hugo"
 	GeneratorRuntime = "direct"
+	SitePublishMode  = PublishModePullRequest
 	DefaultSiteID    = "default"
 	SitesConfigPath  = ""
 	Sites            = []SiteConfig{}
@@ -92,7 +98,12 @@ type SiteConfig struct {
 	ArticleMediaDir string            `yaml:"article_media_dir" json:"article_media_dir"`
 	StaticMediaDir  string            `yaml:"static_media_dir" json:"static_media_dir"`
 	SnippetPaths    []string          `yaml:"snippet_paths" json:"snippet_paths"`
+	Publish         SitePublishConfig `yaml:"publish" json:"publish"`
 	Preview         SitePreviewConfig `yaml:"preview" json:"preview"`
+}
+
+type SitePublishConfig struct {
+	Mode string `yaml:"mode" json:"mode"`
 }
 
 type SitePreviewConfig struct {
@@ -178,6 +189,7 @@ func Init() error {
 	PreviewURL = getEnv("PREVIEW_URL", "/")
 	SiteGenerator = strings.ToLower(getEnv("SITE_GENERATOR", "hugo"))
 	GeneratorRuntime = cleanGeneratorRuntime(getEnv("GENERATOR_RUNTIME", "direct"))
+	SitePublishMode = PublishModePullRequest
 	DefaultSiteID = getEnv("DEFAULT_SITE_ID", "default")
 	SitesConfigPath = getEnv("SITES_CONFIG_PATH", "")
 
@@ -356,6 +368,11 @@ func validateSiteRegistryEntry(site SiteConfig, index int) error {
 		return fmt.Errorf("%s.repo_path is required for site %q", path, strings.TrimSpace(site.ID))
 	}
 
+	switch normalizePublishMode(site.Publish.Mode) {
+	case PublishModePullRequest, PublishModeDirect:
+	default:
+		return fmt.Errorf("%s.publish.mode has unsupported value %q for site %q", path, site.Publish.Mode, strings.TrimSpace(site.ID))
+	}
 	switch generator := strings.ToLower(strings.TrimSpace(site.Generator)); generator {
 	case "", "hugo", "eleventy", "11ty":
 	default:
@@ -438,7 +455,16 @@ func defaultSiteFromGlobals() SiteConfig {
 	})
 }
 
+func normalizePublishMode(mode string) string {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode == "" {
+		return PublishModePullRequest
+	}
+	return mode
+}
+
 func normalizeSiteConfig(site SiteConfig) SiteConfig {
+	site.Publish.Mode = normalizePublishMode(site.Publish.Mode)
 	site.ID = strings.TrimSpace(site.ID)
 	site.Name = strings.TrimSpace(site.Name)
 	site.RepoPath = strings.TrimSpace(site.RepoPath)
@@ -678,6 +704,7 @@ func ApplyRuntime(runtime SiteRuntime) {
 	RepoPath = runtime.RepoPath
 	SiteGenerator = runtime.Generator
 	GeneratorRuntime = runtime.Runtime
+	SitePublishMode = normalizePublishMode(runtime.PublishMode)
 	ContentDir = runtime.ContentDir
 	StaticDir = runtime.StaticDir
 	PublicDir = runtime.PublicDir

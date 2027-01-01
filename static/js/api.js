@@ -163,13 +163,13 @@ export async function createArticle(arg1, arg2) {
     return await res.json();
 }
 
-export async function deleteArticle(path, baseRevision = "") {
+export async function deleteArticle(path, baseRevision = "", siteID = currentSite) {
 	await ensureCSRFToken();
-	const res = await fetch(withSite('/admin/api/delete'), {
+	const res = await fetch(withSite('/admin/api/delete', siteID), {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
-            ...siteHeaders(),
+            ...siteHeaders(siteID),
             ...getCSRFHeaders()
         },
 		body: JSON.stringify({ path, base_revision: baseRevision })
@@ -178,10 +178,11 @@ export async function deleteArticle(path, baseRevision = "") {
 	return await res.json();
 }
 
-export async function resetArticle(path, siteID = currentSite, confirmDelete = false) {
+export async function resetArticle(path, siteID = currentSite, confirmDelete = false, requireMissing = false) {
     await ensureCSRFToken();
     const body = { path };
     if (confirmDelete) body.confirm_delete = true;
+    if (requireMissing) body.require_missing = true;
     const res = await fetch(withSite('/admin/api/article/reset', siteID), {
         method: 'POST',
         headers: {
@@ -195,17 +196,18 @@ export async function resetArticle(path, siteID = currentSite, confirmDelete = f
     return await res.json();
 }
 
-export async function getDiff(payload) {
+export async function getDiff(payload, siteID = currentSite) {
     await ensureCSRFToken();
-    const res = await fetch(withSite('/admin/api/diff'), {
+    const res = await fetch(withSite('/admin/api/diff', siteID), {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
-            ...siteHeaders(),
+            ...siteHeaders(siteID),
             ...getCSRFHeaders()
         },
         body: JSON.stringify(payload)
     });
+    if (!res.ok) throw await responseError(res, "Diff failed");
     return await res.json();
 }
 
@@ -222,14 +224,47 @@ export async function runSync(siteID = currentSite) {
     return await res.json();
 }
 
-export async function runPublish(path, draftID, siteID = currentSite, mode = 'preview') {
+export async function fetchPendingArticleDeletions(siteID = currentSite, signal) {
+    const res = await fetch(withSite('/admin/api/publish/pending-deletions', siteID), { headers: siteHeaders(siteID), signal });
+    if (!res.ok) throw await responseError(res, "削除待ちの記事を取得できませんでした。");
+    const data = await res.json();
+    if (!Array.isArray(data?.paths) || !data.paths.every(path => typeof path === 'string' && path.length)) {
+        throw new Error("削除待ちの記事一覧が不正です。");
+    }
+    return data.paths;
+}
+
+export async function getPublishChanges(path, siteID = currentSite, { draftID, mode, method, branch, previewCommit, deleted } = {}) {
+    const res = await fetchWithCSRF(withSite('/admin/api/publish/changes', siteID), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...siteHeaders(siteID) },
+        body: JSON.stringify({
+            path, draft_id: draftID, mode, publish_method: method, publish_branch: branch,
+            preview_commit_sha: mode === 'preview' ? previewCommit : undefined,
+            deleted: deleted || undefined,
+        }),
+    });
+    if (!res.ok) throw await responseError(res, "公開対象ファイルを確認できませんでした。");
+    const data = await res.json();
+    if (!Array.isArray(data?.paths) || !data.paths.every(file => typeof file === "string" && file.length) || !/^[0-9a-f]{40}$/.test(data.tree ?? "") || typeof data.diff !== "string") {
+        throw new Error("公開対象ファイルの一覧が不正です。");
+    }
+    return { paths: data.paths, tree: data.tree, diff: data.diff };
+}
+
+export async function runPublish(path, draftID, siteID = currentSite, mode = 'preview', { method, branch, previewCommit, deleted, expectedTree } = {}) {
     const res = await fetchWithCSRF(withSite('/admin/api/publish', siteID), {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
             ...siteHeaders(siteID)
         },
-        body: JSON.stringify({ path, draft_id: draftID, mode })
+        body: JSON.stringify({
+            path, draft_id: draftID, mode, publish_method: method, publish_branch: branch,
+            preview_commit_sha: mode === 'preview' ? previewCommit : undefined,
+            deleted: deleted || undefined,
+            publish_tree: expectedTree,
+        })
     });
     if (!res.ok) throw await responseError(res, "Publish failed");
     return await res.json();

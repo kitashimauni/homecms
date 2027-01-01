@@ -393,8 +393,9 @@ func ResetArticle(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Path          string `json:"path"`
-		ConfirmDelete bool   `json:"confirm_delete"`
+		Path           string `json:"path"`
+		ConfirmDelete  bool   `json:"confirm_delete"`
+		RequireMissing bool   `json:"require_missing"`
 	}
 	if err := c.BindJSON(&req); err != nil {
 		ErrorBadRequest(c, "Invalid JSON")
@@ -414,6 +415,17 @@ func ResetArticle(c *gin.Context) {
 	unlock := services.LockRepositoryOperation(runtime)
 	defer unlock()
 
+	if req.RequireMissing {
+		if req.ConfirmDelete || runtime.PublishMode != config.PublishModeDirect || !strings.EqualFold(filepath.Ext(normalizedPath), ".md") {
+			ErrorBadRequest(c, "Invalid pending deletion restore request")
+			return
+		}
+		if _, err := os.Lstat(services.SafeJoin(runtime.RepoPath, runtime.ContentDir, normalizedPath)); !os.IsNotExist(err) {
+			ErrorConflict(c, "Article is no longer a pending deletion; refresh the file list")
+			return
+		}
+	}
+
 	headExists, err := services.ArticleHEADExistsForRuntime(runtime, normalizedPath)
 	if err != nil {
 		if errors.Is(err, services.ErrInvalidArticleResetPath) {
@@ -421,6 +433,10 @@ func ResetArticle(c *gin.Context) {
 		} else {
 			ErrorInternal(c, "Reset failed: "+err.Error())
 		}
+		return
+	}
+	if !headExists && req.RequireMissing {
+		ErrorConflict(c, "Article is no longer a pending deletion; refresh the file list")
 		return
 	}
 	if !headExists && !req.ConfirmDelete {
@@ -437,9 +453,18 @@ func ResetArticle(c *gin.Context) {
 		slog.Warn("Failed to prepare Local Live Preview metadata before article reset", "site", runtime.ID, "path", normalizedPath, "error", err)
 	}
 
-	result, err := services.ResetArticleToHEADForRuntime(runtime, normalizedPath, req.ConfirmDelete)
+	var result services.ArticleResetResult
+	if req.RequireMissing {
+		result, err = services.RestorePendingDeletionForRuntime(runtime, normalizedPath)
+	} else {
+		result, err = services.ResetArticleToHEADForRuntime(runtime, normalizedPath, req.ConfirmDelete)
+	}
 	if err != nil {
-		if errors.Is(err, services.ErrInvalidArticleResetPath) {
+		if errors.Is(err, services.ErrPendingDeletionChanged) {
+			ErrorConflict(c, "Article is no longer a pending deletion; refresh the file list")
+		} else if errors.Is(err, services.ErrProductionPublishConflict) {
+			ErrorConflict(c, "The production branch is not checked out; synchronize the repository first")
+		} else if errors.Is(err, services.ErrInvalidArticleResetPath) {
 			ErrorBadRequest(c, err.Error())
 		} else {
 			ErrorInternal(c, "Reset failed: "+err.Error())
@@ -583,6 +608,10 @@ func GetConfig(c *gin.Context) {
 		"site_id":           runtime.ID,
 		"config_source":     configSource,
 		"warnings":          warnings,
+		"publish": gin.H{
+			"mode": runtime.PublishMode,
+			"branch": runtime.GitBranch,
+		},
 		"markdown_preview": gin.H{
 			"enabled": runtime.MarkdownPreviewEnabled,
 		},

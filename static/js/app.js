@@ -3,9 +3,13 @@ import * as UI from './ui.js';
 import * as Editor from './editor.js';
 import {
     getPublishMode,
-    publishConfirmationMessage,
+    confirmAndPublish,
+    publishDialog,
+    publishMethod,
+    publishResultMessage,
     publishStatusLabel,
 } from './publish.js';
+import { createPendingDeletionSyncWarnings, renderPendingDeletions } from './pending_deletions.js';
 import { createSiteRequestTracker } from './site_request.js';
 import { reloadConfigAfterSync } from './config_reload.js';
 import {
@@ -49,6 +53,7 @@ let localPreviewURLResolution = null;
 let localPreviewFreshReloadKeySeen = "";
 let localPreviewLiveReload = null;
 const siteRequestTracker = createSiteRequestTracker();
+const pendingDeletionSyncWarnings = createPendingDeletionSyncWarnings();
 
 const LOCAL_PREVIEW_POLL_MS = 3000;
 const LOCAL_PREVIEW_FRESH_NAVIGATION_MAX_ATTEMPTS = 120;
@@ -90,8 +95,9 @@ function updatePublishButtonAvailability() {
         : deploymentEnabled
             ? `Deployment Previewは${publishStatusLabel(deploymentState?.status)}です。現在の編集内容からPublish`
             : '現在の編集内容からPublish';
-    button.title = label;
-    button.setAttribute('aria-label', label);
+    const operation = publishMethod(cmsConfig) === 'direct' ? '直接 push' : 'PR 作成';
+    button.title = `${label}（${operation}）`;
+    button.setAttribute('aria-label', button.title);
 }
 
 init();
@@ -131,7 +137,12 @@ async function init() {
     };
     window.createNewFile = () => Editor.createNewFile(refreshFileList);
     window.deleteFile = async () => {
-        await Editor.deleteFile(refreshFileList);
+        const siteID = API.getCurrentSite();
+        const generation = siteRequestTracker.generation;
+        const direct = publishMethod(cmsConfig) === 'direct';
+        // Local deletion is a separate operation; the server-derived list
+        // keeps the user able to retry or restore even after a page reload.
+        await Editor.deleteFile(() => refreshFileList(siteID, null, generation), { pendingPublication: direct });
         updatePublishButtonAvailability();
     };
     window.insertImage = () => {
@@ -398,15 +409,50 @@ async function loadFile(path) {
 }
 
 async function refreshFileList(siteID = API.getCurrentSite(), request = null, generation = request?.generation ?? siteRequestTracker.generation) {
-    if (!isCurrentSiteContext(siteID, generation) || (request && !isCurrentSiteRequest(request))) return null;
+    const isSiteCurrent = () => isCurrentSiteContext(siteID, generation);
+    const isCurrent = () => isSiteCurrent() && (!request || isCurrentSiteRequest(request));
+    if (!isCurrent()) return null;
     try {
-        const files = await API.fetchArticles(siteID, request?.controller.signal);
-        if (files && isCurrentSiteContext(siteID, generation) && (!request || isCurrentSiteRequest(request))) {
+        const direct = publishMethod(cmsConfig) === 'direct';
+        const pendingRequest = direct
+            ? API.fetchPendingArticleDeletions(siteID, request?.controller.signal)
+                .then(paths => ({ paths })).catch(error => ({ paths: [], error }))
+            : Promise.resolve({ paths: [] });
+        const [files, pending] = await Promise.all([
+            API.fetchArticles(siteID, request?.controller.signal), pendingRequest,
+        ]);
+        if (files && isCurrent()) {
             UI.renderFileList(files, cmsConfig);
+            if (direct) {
+                renderPendingDeletions(document.getElementById('file-list'), pending.paths, {
+                    error: pending.error,
+                    requiresSync: path => pendingDeletionSyncWarnings.has(siteID, path),
+                    onRetry: () => refreshFileList(siteID, null, generation),
+                    onPublish: async path => {
+                        if (!isSiteCurrent() || pendingDeletionSyncWarnings.has(siteID, path)) return;
+                        await runPublish(path, Editor.getOrCreateDraftID(siteID, path), true);
+                    },
+                    onRestore: async path => {
+                        if (!isSiteCurrent() || publishInProgress || pendingDeletionSyncWarnings.has(siteID, path)) return;
+                        if (!confirm(`「${path}」をローカルのGit HEAD版から復元しますか？ 本番の変更は行いません。`)) return;
+                        if (!isSiteCurrent()) return;
+                        try {
+                            const response = await Editor.runGitMutation(() => API.resetArticle(path, siteID, false, true));
+                            if (isSiteCurrent()) UI.showToast(response?.local_preview_sync === false
+                                ? "記事を復元しましたがLocal Live Previewの同期に失敗しました。"
+                                : "Git HEAD版の記事を復元しました。", response?.local_preview_sync === false ? "warning" : "success");
+                        } catch (error) {
+                            if (isSiteCurrent()) UI.showToast("復元できませんでした: " + error.message, "error");
+                        } finally {
+                            if (isSiteCurrent()) await refreshFileList(siteID, null, generation);
+                        }
+                    },
+                });
+            }
             return files;
         }
     } catch (e) {
-        if (e?.name === 'AbortError' || !isCurrentSiteContext(siteID, generation) || (request && !isCurrentSiteRequest(request))) return null;
+        if (e?.name === 'AbortError' || !isCurrent()) return null;
         UI.showToast("Failed to fetch file list", "error");
     }
     return null;
@@ -1047,6 +1093,7 @@ async function runSync() {
         syncResponseReceived = true;
         if (data.status === 'ok') {
             syncCompleted = true;
+            pendingDeletionSyncWarnings.clearSite(siteID);
             if (!isCurrentSiteContext(siteID, siteGeneration)) return;
             resetLocalPreviewArticleURL();
             closeEmbeddedLocalPreview();
@@ -1132,13 +1179,12 @@ async function runSync() {
     }
 }
 
-async function runPublish(path, draftID) {
+async function runPublish(path, draftID, deleted = false) {
     const siteID = API.getCurrentSite();
     const siteGeneration = siteRequestTracker.generation;
     const isCurrent = () => (
         isCurrentSiteContext(siteID, siteGeneration) &&
-        path === Editor.getCurrentPath() &&
-        draftID === Editor.getDraftID()
+        (deleted ? Editor.getCurrentPath() !== path : path === Editor.getCurrentPath() && draftID === Editor.getDraftID())
     );
     if (publishInProgress) {
         UI.showToast("Publish is already running", "warning");
@@ -1148,37 +1194,56 @@ async function runPublish(path, draftID) {
         UI.showToast("No file selected", "warning");
         return;
     }
-    const mode = getPublishMode({
-        deploymentEnabled,
-        deploymentStatus: deploymentState?.status,
-    });
-    if (!confirm(publishConfirmationMessage({
-        deploymentEnabled,
-        deploymentStatus: deploymentState?.status,
-    }))) return;
     publishInProgress = true;
 
     const btn = document.getElementById('publish-btn');
     let originalText = "";
     if (btn) {
         originalText = btn.innerHTML;
-        btn.textContent = "PRを作成中…";
+        btn.textContent = "差分を確認中…";
         btn.disabled = true;
     }
 
     try {
-        await Editor.flushPendingSave();
+        if (!deleted) await Editor.flushPendingSave();
         if (!isCurrent()) return;
-        const data = await Editor.runGitMutation(() => API.runPublish(path, draftID, siteID, mode));
-        if (!isCurrent()) return;
-        if (data.status === 'ok') {
-            UI.showToast("PRを作成しました", "success");
-            const url = UI.safeExternalURL(data.url);
-            if (url) window.open(url, '_blank', 'noopener');
-            await refreshFileList(siteID, null, siteGeneration);
-        } else {
-            UI.showToast("Publish Error: " + data.log, "error");
+        const method = publishMethod(cmsConfig);
+        const branch = cmsConfig?._cms?.publish?.branch;
+        if (deleted && method !== 'direct') return;
+        const options = {
+            siteID, path, method, branch, deleted,
+            deploymentEnabled: !deleted && deploymentEnabled,
+            deploymentStatus: deploymentState?.status,
+            previewCommit: deploymentState?.commit_sha,
+        };
+        const payload = deleted ? null : Editor.getPayload();
+        const unchanged = () => isCurrent() && method === publishMethod(cmsConfig)
+            && branch === cmsConfig?._cms?.publish?.branch
+            && (deleted || (!Editor.hasUnsavedChanges() && JSON.stringify(payload) === JSON.stringify(Editor.getPayload())
+                && options.deploymentStatus === deploymentState?.status && options.previewCommit === deploymentState?.commit_sha));
+        const direct = method === 'direct';
+        const result = await confirmAndPublish({
+            path, draftID, siteID, options, api: API,
+            runMutation: Editor.runGitMutation, isCurrent, unchanged,
+            onPushStart: () => {
+                if (btn) btn.textContent = direct ? "本番に push 中…" : "PR を作成中…";
+            },
+        });
+        if (result.status === 'changed') {
+            UI.showToast("確認中に公開内容が変わりました。再度差分を確認してください。", "warning");
+            return;
         }
+        if (result.status !== 'ok') return;
+        const data = result.data;
+        if (deleted && data.local_sync_required) pendingDeletionSyncWarnings.mark(siteID, path);
+        const url = UI.safeExternalURL(data.url);
+        if (!direct && url) window.open(url, '_blank', 'noopener');
+        if (!deleted && isCurrent()) await refreshFileList(siteID, null, siteGeneration);
+        await publishDialog({
+            title: `${siteID}・${path} — ${data.local_sync_required ? '要同期' : 'Git 反映結果'}`,
+            message: publishResultMessage(data),
+            url,
+        });
     } catch (e) {
         if (!isCurrent()) return;
         const details = [
@@ -1188,6 +1253,7 @@ async function runPublish(path, draftID) {
         UI.showToast(`Publish failed${details ? ` (${details})` : ""}: ${e.message}`, "error");
     } finally {
         publishInProgress = false;
+        if (deleted && isCurrent()) await refreshFileList(siteID, null, siteGeneration);
         if (btn) {
             btn.innerHTML = originalText;
             btn.disabled = false;

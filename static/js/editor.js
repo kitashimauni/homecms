@@ -10,6 +10,7 @@ let lastSavedPayload = "";
 let lastQueuedPayload = "";
 let saveQueue = Promise.resolve();
 let deletingPath = "";
+let activeDeletionOperation = null;
 let previewTimer = null;
 let previewController = null;
 let previewRevision = 0;
@@ -205,6 +206,7 @@ export function clearEditor() {
     lastSavedPayload = "";
     lastQueuedPayload = "";
     deletingPath = "";
+    activeDeletionOperation = null;
     articleRevisionConflictPath = "";
 
     const display = document.getElementById('filename-display');
@@ -628,7 +630,7 @@ export async function loadFile(path, { allowDuringGitSync = false, allowDuringAr
     }
 }
 
-function getPayload() {
+export function getPayload() {
     if (currentData?.path === currentPath && typeof currentData.raw_content === 'string' && currentData.raw_content !== '') {
         return {
             path: currentPath,
@@ -678,7 +680,7 @@ export async function saveFile() {
     }
 }
 
-export async function deleteFile(refreshListCb) {
+export async function deleteFile(refreshListCb, { pendingPublication = false } = {}) {
     if (gitSyncInProgress) {
         return UI.showToast(GIT_SYNC_WRITE_PAUSED_MESSAGE, "warning");
     }
@@ -690,9 +692,18 @@ export async function deleteFile(refreshListCb) {
         return UI.showToast("Article deletion is already in progress", "warning");
     }
 
-    if (!confirm("Are you sure you want to delete this article?\nThis action cannot be undone.")) return;
+    const message = pendingPublication
+        ? "記事をローカルで削除しますか？\n本番から削除するには一覧の「削除を公開」を選んでください。本番のHEAD版を復元することもできます（未公開の変更は失われます）。"
+        : "Are you sure you want to delete this article?\nThis action cannot be undone.";
+    if (!confirm(message)) return;
 
     const pathToDelete = currentPath;
+    const siteIDToDelete = API.getCurrentSite();
+    const generation = articleLoadGeneration;
+    const operation = {};
+    activeDeletionOperation = operation;
+    const isCurrent = () => API.getCurrentSite() === siteIDToDelete &&
+        currentPath === pathToDelete && articleLoadGeneration === generation;
     let deleted = false;
     clearAutoSaveTimer();
     cancelLocalPreviewTimer();
@@ -707,8 +718,14 @@ export async function deleteFile(refreshListCb) {
         // shadow files, otherwise a late update could recreate the deleted
         // article in the resident workspace.
         await waitForLocalPreviewUpdates();
+        if (!isCurrent()) return;
         assertEditorMutationAllowed();
-        const deleteResponse = await runGitMutation(() => API.deleteArticle(pathToDelete, currentData?.revision || ""));
+        const revision = currentData?.revision || "";
+        const deleteResponse = await runGitMutation(() => {
+            if (!isCurrent()) return null;
+            return API.deleteArticle(pathToDelete, revision, siteIDToDelete);
+        });
+        if (!deleteResponse) return;
         // Production deletion is committed at this point. The server removes
         // the corresponding file from the site-scoped preview workspace while
         // keeping the generator runtime alive for the next article.
@@ -716,12 +733,13 @@ export async function deleteFile(refreshListCb) {
         if (deleteResponse?.local_preview_sync === false) {
             UI.showToast("Article deleted, but Local Live Preview sync failed", "warning");
         } else {
-            UI.showToast("Article deleted", "success");
+            UI.showToast(pendingPublication ? "ローカル削除完了。本番反映は「本番反映待ちの削除」から実行してください。" : "Article deleted", "success");
         }
 
-        if (currentPath === pathToDelete) {
+        if (isCurrent()) {
             cancelMarkdownPreview();
             currentPath = "";
+            notifyArticlePathChanged();
             currentData = null;
             resetLocalPreviewClientState();
             lastSavedPayload = "";
@@ -733,7 +751,9 @@ export async function deleteFile(refreshListCb) {
         }
 
         if (refreshListCb) await refreshListCb();
+        return pathToDelete;
     } catch (e) {
+        if (!isCurrent() && !deleted) return;
         if (deleted) {
             UI.showToast("Article deleted, but refreshing the editor failed: " + e.message, "warning");
         } else if (isArticleRevisionConflict(e)) {
@@ -742,10 +762,11 @@ export async function deleteFile(refreshListCb) {
             UI.showToast("Delete failed: " + e.message, "error");
         }
     } finally {
-        if (deletingPath === pathToDelete) {
+        if (activeDeletionOperation === operation) {
             deletingPath = "";
+            activeDeletionOperation = null;
         }
-        if (!deleted && currentPath === pathToDelete) {
+        if (!deleted && isCurrent()) {
             handleEditorChange();
         }
     }

@@ -8,6 +8,7 @@ import (
 	"hugo-cms/pkg/config"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -107,6 +108,27 @@ func previewImageURL(runtime config.SiteRuntime, articlePath, rawURL string) (st
 }
 
 func previewImageTarget(runtime config.SiteRuntime, articlePath, rawURL string) (string, string, bool) {
+	repoPath, externalURL, ok := previewImageTargetPath(runtime, articlePath, rawURL)
+	if !ok || externalURL != "" {
+		return repoPath, externalURL, ok
+	}
+	fullPath := SafeJoin(runtime.RepoPath, "", repoPath)
+	info, err := os.Stat(fullPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", "", false
+	}
+	return repoPath, "", true
+}
+
+// Resolve a validated media reference even if it has been deleted locally.
+func previewImageTargetPath(runtime config.SiteRuntime, articlePath, rawURL string) (string, string, bool) {
+	return resolveMediaReference(runtime, staticMediaTargetForRuntime(runtime), articlePath, rawURL)
+}
+
+// resolveMediaReference is the inverse of the media picker's usage URL mapping.
+// The configured public prefix is authoritative even when the target is missing:
+// falling back to static_dir in that case could select an unrelated same-name file.
+func resolveMediaReference(runtime config.SiteRuntime, staticMedia staticMediaTarget, articlePath, rawURL string) (string, string, bool) {
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return "", "", false
@@ -117,27 +139,50 @@ func previewImageTarget(runtime config.SiteRuntime, articlePath, rawURL string) 
 		}
 		return "", "", false
 	}
-	if parsed.Host != "" || parsed.Path == "" || strings.Contains(parsed.Path, "\\") {
-		return "", "", false
-	}
-
-	decodedPath, err := url.PathUnescape(parsed.Path)
-	if err != nil {
+	// url.Parse already unescapes Path. Decoding again can change a
+	// literal percent-encoded filename into an unrelated filesystem path.
+	decodedPath := parsed.Path
+	if parsed.Host != "" || decodedPath == "" || strings.ContainsAny(decodedPath, "\\\x00") || strings.HasPrefix(decodedPath, "//") {
 		return "", "", false
 	}
 	var repoPath string
 	if strings.HasPrefix(decodedPath, "/") {
-		repoPath = filepath.ToSlash(filepath.Join(runtime.StaticDir, filepath.FromSlash(strings.TrimPrefix(decodedPath, "/"))))
+		for _, component := range strings.Split(decodedPath, "/") {
+			if component == ".." {
+				return "", "", false
+			}
+		}
+		decodedPath = path.Clean(decodedPath)
+		publicBase, err := url.PathUnescape(staticMedia.publicBase)
+		if err != nil {
+			return "", "", false
+		}
+		if publicBase != "" {
+			publicBase = path.Clean(publicBase)
+			if publicBase == "/" {
+				publicBase = ""
+			}
+		}
+		mediaDir := runtime.StaticDir
+		rel := strings.TrimPrefix(decodedPath, "/")
+		switch {
+		case publicBase == "":
+			mediaDir = staticMedia.repoRelDir
+		case decodedPath == publicBase:
+			return "", "", false // directory, not a media resource
+		case strings.HasPrefix(decodedPath, publicBase+"/"):
+			mediaDir = staticMedia.repoRelDir
+			rel = strings.TrimPrefix(decodedPath, publicBase+"/")
+		}
+		if rel == "" || SafeJoin(runtime.RepoPath, mediaDir, filepath.FromSlash(rel)) == "" {
+			return "", "", false
+		}
+		repoPath = filepath.ToSlash(filepath.Join(mediaDir, filepath.FromSlash(rel)))
 	} else {
 		articleRepoPath := filepath.Join(runtime.ContentDir, filepath.FromSlash(articlePath))
 		repoPath = filepath.ToSlash(filepath.Join(filepath.Dir(articleRepoPath), filepath.FromSlash(decodedPath)))
 	}
-	if !ValidateMediaRepoPathForRuntime(runtime, repoPath) {
-		return "", "", false
-	}
-	fullPath := SafeJoin(runtime.RepoPath, "", repoPath)
-	info, err := os.Stat(fullPath)
-	if err != nil || !info.Mode().IsRegular() {
+	if !validateMediaRepoPath(runtime, staticMedia, repoPath) {
 		return "", "", false
 	}
 	return repoPath, "", true
