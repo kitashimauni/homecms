@@ -253,14 +253,23 @@ sites:
 
 ## 更新
 
+CMSリポジトリのルートで実行します（初回のみ、新しいスクリプトを取得するために先に `git pull --ff-only` が必要です）。
+
 ```bash
-git pull --ff-only
-docker compose build --pull
-docker compose --profile tools run --rm tool-bootstrap
-docker compose up -d hugo-cms
+bash deploy/update.sh
 ```
 
-appだけの更新でもbootstrapを再実行して問題ありません。サイトの実行コードを再評価したくない場合は、変更内容を確認したうえでappだけを再作成します。
+サイトのmise設定やlockfileなどを変更した場合、またはtoolchainの再準備が必要な場合は、明示的にbootstrapを実行します。
+
+```bash
+bash deploy/update.sh --with-tools
+```
+
+スクリプトは `origin/main` をfast-forwardで取得し、Compose設定を検証して稼働中のCMSを停止せずにimageをbuildします。必要に応じてbootstrapを実行したあと、CMSを更新して最大120秒のcontainer health待機と `/ready` 確認を行います。失敗した手順以降は実行しません。起動後のhealth/readiness失敗時も終了コードは非0ですが、自動rollbackは行いません。
+
+ローカルの `main` に未pushのcommitやtracked fileの変更がある場合は中断します（複数サイトのmount設定など、未stageの `compose.yml` のローカル変更は除きます。競合時はGitが更新を中断します）。既存の `.env`、`sites.yml`、サイトrepo、named volumeの削除や初期化は行いません。サイトrepo自体のpullも行いません。近年のDocker Compose v2（`up --wait-timeout` 対応）が必要です。
+
+通常のCMS本体更新ではbootstrapを省略し、既存のツールとNode.js依存を再利用します。`--with-tools` 使用時は、共有のサイト依存関係が更新されるため、ユーザーが編集中でない時間帯に実施してください。
 
 `mise-data`と`preview-state`はnamed volumeです。`preview-state`は`/data/homecms`へmountされ、`PREVIEW_STATE_DIR=/data/homecms/preview-deployments`のdraft/deployment stateを保持します。provider tokenは保存しません。通常の`docker compose down`では残ります。`docker compose down --volumes`はtoolchainとpreview stateを削除するため、意図した初期化時だけ実行してください。
 

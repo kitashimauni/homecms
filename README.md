@@ -104,6 +104,17 @@ docker compose up -d hugo-cms
 
 appは非rootで動作し、bind mountしたrepoを`chown`しません。mise tools/cacheはnamed volumeに保持され、appを再起動しても`mise install`やNode.js依存のインストールは自動実行されません。既定の公開先は`127.0.0.1:8080`です。詳しい設定と安全境界は[Docker + mise デプロイガイド](docs/guides/docker-mise-deployment.md)を参照してください。
 
+### 更新
+
+既存のDocker環境は、CMSリポジトリのルートで次のコマンドを実行すると、最新の `main` の取得から再build、起動、health/readiness確認まで行います。
+
+```bash
+bash deploy/update.sh
+```
+
+初回はこのスクリプトを取得するために `git pull --ff-only && bash deploy/update.sh` を実行してください。サイトのmise設定や依存関係も更新するときは `bash deploy/update.sh --with-tools` を使用します。詳細は[更新手順](docs/guides/docker-mise-deployment.md#更新)を参照してください。
+
+
 ## 設定リファレンス
 
 すべての設定は環境変数または `.env` ファイルで指定します。

@@ -300,12 +300,13 @@ sudo systemctl start hugo-cms
 
 ### Dockerの更新
 
+初回は `git pull --ff-only` でスクリプトを取得し、以降はCMSリポジトリのルートで以下を実行します。
+
 ```bash
-git pull --ff-only
-docker compose build --pull
-docker compose --profile tools run --rm tool-bootstrap
-docker compose up -d hugo-cms
+bash deploy/update.sh
 ```
+
+サイトの依存関係も準備する場合は `bash deploy/update.sh --with-tools` を使用します。[Docker + mise デプロイガイドの更新手順](docker-mise-deployment.md#更新)を参照してください。
 
 サイトのmise設定、lockfile、package manager、依存関係を更新した場合も、appを再作成する前に`tool-bootstrap`を再実行します。appの再起動だけではtoolchainやNode.js依存は変更されません。
 
