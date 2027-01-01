@@ -81,7 +81,11 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Validate shell scripts
-        run: bash -n deploy/*.sh
+        run: |
+          for script in deploy/*.sh; do bash -n "$script"; done
+
+      - name: Verify one-command deployment
+        run: bash deploy/update-test.sh
 
       - name: Prepare smoke-test configuration
         run: |
